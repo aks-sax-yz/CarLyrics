@@ -45,6 +45,8 @@ final class LiveActivityController {
     /// The current activity was requested by this process and the app hasn't left the
     /// foreground since — nothing to refresh. Adopted leftovers and backgrounded ones aren't.
     private var boxIsFresh = false
+    /// The current activity was found from an earlier run, not requested by this one.
+    private var adoptedLeftover = false
     /// Freeze diagnostics: does the system's copy of the content match our last push, how long
     /// pushes take, and why the last request failed (logged once per distinct error).
     private var systemHasLatest = true
@@ -102,6 +104,7 @@ final class LiveActivityController {
             let leftover = ActivityBox(activity)
             if box == nil {
                 box = leftover
+                adoptedLeftover = true
                 EventLog.log("activity \(leftover.shortID) leftover \(activity.activityState) adopted")
                 observe(leftover)
             } else {
@@ -129,6 +132,7 @@ final class LiveActivityController {
             let fresh = ActivityBox(activity)
             box = fresh
             boxIsFresh = true
+            adoptedLeftover = false
             recordAttempt(at: now)
             lastState = initial
             systemHasLatest = true
@@ -151,11 +155,14 @@ final class LiveActivityController {
 
     /// Swap in a fresh activity while the app is in the foreground (the only time iOS grants
     /// one — a background request fails with `visibility`). Called whenever the app becomes
-    /// active; replaces only an adopted leftover or one that has been through the background, so
-    /// opening the app recovers a frozen widget. The old one is ended only once the new one exists.
+    /// active; replaces only one that looks frozen: an adopted leftover, one iOS marked stale, or
+    /// one whose system copy is behind our pushes. A healthy one stays: replacing it every time the
+    /// app opened refreshed the CarPlay screen and restarted its clocks (5 times in the 2026-11-26
+    /// drive, Akshat's "random refresh glitch"). The old one is ended only once the new one exists.
     func restart() async {
         reconcile() // adopt a leftover first, so it gets replaced rather than kept
-        guard let old = box, !boxIsFresh else { return }
+        guard let old = box, !boxIsFresh,
+              adoptedLeftover || old.activity.activityState == .stale || !systemHasLatest else { return }
         let state = lastState ?? old.activity.content.state
         box = nil
         await ensureActivity(songId: old.songId, initial: state)

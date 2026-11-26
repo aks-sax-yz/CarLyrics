@@ -45,6 +45,9 @@ struct LyricsActivityAttributes: ActivityAttributes {
         /// The safety net tripped (iOS ended the activity right after a heavy update): the widget skips
         /// the extras (halfway frames, glow) for the rest of the drive. nil = full.
         var lite: Bool? = nil
+        /// Settings › Diagnostics › CarPlay Update Test: the update number (one every 2s from `songStart`).
+        /// The widget shows a test card instead of the lyrics. nil = normal.
+        var test: Int? = nil
     }
 
     /// Line-switch styles. Slide/Wipe/Karaoke switch on iOS's clock (only timer views animate in a
@@ -70,6 +73,11 @@ struct LyricsActivityAttributes: ActivityAttributes {
         var at: Date
         /// Word timings for Karaoke (WordSweep's format); nil = sweep the whole line.
         var w: String? = nil
+
+        /// Which line this is, across pushes: views are keyed by it, not by place in the window. The window
+        /// moves 4 lines per push, and keyed by index every line's view changed content, so iOS animated
+        /// the line being sung into itself mid-line (Akshat's "refresh glitch", 2026-11-26).
+        var key: String { "\(at.timeIntervalSinceReferenceDate)|\(text)" }
 
         /// The decoded words, if they match the text's words (else the line sweeps whole).
         var words: [WordSweep.Word]? {

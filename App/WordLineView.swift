@@ -98,11 +98,15 @@ struct WordLineRenderer: TextRenderer {
         // Lift while sung, settle by the end.
         let lift = -0.05 * em * sin(.pi * p)
 
-        // Held word: 1s+, 2–7 letters (grapheme count ≈ glyphs once romanized).
+        // Held word: glows from 0.7s (full by 1.2s) at any length, as Apple Music does; the letter-by-letter
+        // swell stays for 1s+ and 2–7 letters, where spreading the letters doesn't crowd the line
+        // (grapheme count ≈ glyphs once romanized). Long, one-letter or 0.7–1s held words crawled unlit before
+        // (Akshat, 2026-11-27).
         let n = slices.count
-        let held = swell && duration >= 1 && (2...7).contains(n)
+        let glows = swell && duration >= 0.7 && n >= 1
+        let held = glows && duration >= 1 && (2...7).contains(n)
         let k = min(max(duration - 1, 0), 1)
-        let glowMax = 0.45 * min(max((duration - 1) / 0.5, 0), 1)
+        let glowMax = glows ? 0.45 * min(max((duration - 0.7) / 0.5, 0), 1) : 0
 
         for (j, slice) in slices.enumerated() {
             let rect = slice.typographicBounds.rect
@@ -110,17 +114,19 @@ struct WordLineRenderer: TextRenderer {
             let mid = rect.midX - minX
             c.opacity = 0.4 + 0.6 * min(max((edge - mid) / soft + 0.5, 0), 1)
             c.translateBy(x: 0, y: lift)
-            if held {
+            if glows {
                 let stagger = min(0.4 * duration / Double(n), 0.4)
                 let rise = max(2 * duration / Double(n), 0.05)
                 let env = Self.envelope(elapsed - Double(j) * stagger, rise: rise, fall: min(duration, 3))
                 if env > 0 {
-                    let side = n > 1 ? (Double(j) - Double(n - 1) / 2) / (Double(n - 1) / 2) : 0
-                    let scale = 1 + 0.1 * k * env
-                    c.translateBy(x: 0.05 * em * k * env * side, y: -0.05 * em * k * env)
-                    c.translateBy(x: rect.midX, y: rect.midY)
-                    c.scaleBy(x: scale, y: scale)
-                    c.translateBy(x: -rect.midX, y: -rect.midY)
+                    if held {
+                        let side = n > 1 ? (Double(j) - Double(n - 1) / 2) / (Double(n - 1) / 2) : 0
+                        let scale = 1 + 0.1 * k * env
+                        c.translateBy(x: 0.05 * em * k * env * side, y: -0.05 * em * k * env)
+                        c.translateBy(x: rect.midX, y: rect.midY)
+                        c.scaleBy(x: scale, y: scale)
+                        c.translateBy(x: -rect.midX, y: -rect.midY)
+                    }
                     if glowMax > 0 { c.addFilter(.shadow(color: .white.opacity(glowMax * env), radius: 0.18 * em)) }
                 }
             }

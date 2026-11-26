@@ -54,59 +54,67 @@ struct LyricsActivityView: View {
     let state: LyricsActivityAttributes.ContentState
 
     var body: some View {
-        switch family {
-        case .small: LyricsSmallView(state: state)      // CarPlay / Watch
-        default: LyricsLockScreenView(state: state)     // phone lock screen (.medium)
+        if let n = state.test {
+            UpdateTestCard(state: state, n: n)
+        } else {
+            switch family {
+            case .small: LyricsSmallView(state: state)      // CarPlay / Watch
+            default: LyricsLockScreenView(state: state)     // phone lock screen (.medium)
+            }
         }
     }
 }
 
 /// CarPlay layout, Apple Music style: the current line, the next one smaller and dimmed below it
 /// (lines slide up from one to the other, see ClockedText), then the progress bar and the song + time.
-/// iOS gives it a fixed 227 × 90 pt box on CarPlay (2026-11-20 sysdiagnose), room for one row each. It's
+/// iOS gave it a 227 × 90 pt box in Akshat's car (2026-11-20 sysdiagnose); other cars can differ, so rows
+/// drop out when they don't fit (see `body`). It's
 /// the only lyrics surface that keeps time there: CarPlay draws plain widgets as still images.
 struct LyricsSmallView: View {
     let state: LyricsActivityAttributes.ContentState
+    static let barHeight: CGFloat = 6
 
     var body: some View {
         // The bar (a Settings switch, on by default) costs a row, so the lyrics drop a size with it.
-        let bar = state.showsProgress ?? true
-        let (big, small): (CGFloat, CGFloat) = bar ? (18, 14) : (20, 16)
-        VStack(alignment: .leading, spacing: 4) {
-            // One row each at a fixed size: a line wider than the box is cut into parts shown in
-            // turn (LyricFit), never shrunk.
-            GeometryReader { geo in
-                let style = state.transition ?? .instant
-                let parts = LyricFit.split(state.lines ?? [], width: geo.size.width, font: LyricFit.font(big), rows: 1)
-                let lite = state.lite == true
-                VStack(alignment: .leading, spacing: 2) {
-                    ClockedText(lines: parts, fallback: state.currentLine, style: style, wordFontSize: big,
-                                glow: !lite && !(state.background?.wantsDarkText ?? false))
-                        .font(.lyric(big))
-                        .lineLimit(1)
-                    NextLine(lines: parts, fallback: state.nextLine, style: style)
-                        .font(.lyric(small))
-                        .opacity(NextLine.opacity)
-                        .lineLimit(1)
-                }
-                .overlay(alignment: .topLeading) {
-                    if style != .wipe && !lite && !parts.isEmpty {
-                        LineHop(lines: parts, big: big, small: small)
+        let wantBar = state.showsProgress ?? true
+        let (big, small): (CGFloat, CGFloat) = wantBar ? (18, 14) : (20, 16)
+        // iOS sizes this box per car (227 × 90 in Akshat's): what doesn't fit goes, bar first, then the
+        // next line, so the current line and the song row always show.
+        GeometryReader { box in
+            let room = box.size.height - 16 // the vertical padding below
+            let line = LyricFit.font(big).lineHeight, nextLine = LyricFit.font(small).lineHeight + 2
+            let songRow = UIFont.preferredFont(forTextStyle: .caption2).lineHeight
+            let showNext = room >= line + nextLine + 4 + songRow
+            let bar = wantBar && room >= line + (showNext ? nextLine : 0) + 4 + Self.barHeight + 4 + songRow
+            VStack(alignment: .leading, spacing: 4) {
+                // One row each at a fixed size: a line wider than the box is cut into parts shown in
+                // turn (LyricFit), never shrunk.
+                GeometryReader { geo in
+                    let style = state.transition ?? .instant
+                    let parts = LyricFit.split(state.lines ?? [], width: geo.size.width, font: LyricFit.font(big), rows: 1)
+                    let lite = state.lite == true
+                    VStack(alignment: .leading, spacing: 2) {
+                        ClockedText(lines: parts, fallback: state.currentLine, style: style, wordFontSize: big,
+                                    glow: !lite && !(state.background?.wantsDarkText ?? false))
+                            .font(.lyric(big))
+                            .lineLimit(1)
+                        if showNext {
+                            NextLine(lines: parts, fallback: state.nextLine, style: style)
+                                .font(.lyric(small))
+                                .opacity(NextLine.opacity)
+                                .lineLimit(1)
+                        }
                     }
                 }
+                if bar { SongProgress(state: state) }
+                SongRow(state: state)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
-            if bar { SongProgress(state: state) }
-            HStack(spacing: 6) {
-                SongTitle(state: state)
-                Spacer(minLength: 0)
-                SongTime(state: state).layoutPriority(1)
-            }
-            .font(.caption2)
-            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
         // CarPlay ignores `activityBackgroundTint` and always draws its glass (Akshat, 2026-11-25:
         // Album showed on the phone, never in the car), so paint Solid/Album here. The ShapeStyle
         // overload fills under any system margins too. Glass (nil) leaves CarPlay's own.
@@ -169,12 +177,16 @@ struct LyricsLockScreenView: View {
                     .transition(.push(from: .bottom))
                     .animation(.smooth(duration: 0.45), value: current.at)
                 } else {
+                    // On CarPlay the lock screen is a second copy nobody reads while driving, and iOS ended
+                    // the activity ~1s after the lock screen lit up in 8 of 12 recent kills: draw only the
+                    // next few lines here (the window moves every 4).
+                    let near = LyricFit.split(Array(lines.prefix(5)), width: geo.size.width, font: LyricFit.font(20), rows: rows)
                     VStack(alignment: .leading, spacing: 8) {
-                        ClockedText(lines: parts, fallback: state.currentLine, style: style, wordFontSize: words,
-                                    glow: !(state.background?.wantsDarkText ?? false))
+                        ClockedText(lines: near, fallback: state.currentLine, style: style, wordFontSize: words,
+                                    glow: state.lite != true && !(state.background?.wantsDarkText ?? false))
                             .font(.lyric(20))
                             .lineLimit(rows)
-                        NextLine(lines: parts, fallback: state.nextLine, style: style)
+                        NextLine(lines: near, fallback: state.nextLine, style: style)
                             .font(.system(size: 17))
                             .opacity(NextLine.opacity)
                             .lineLimit(2)
@@ -200,19 +212,58 @@ struct LyricsLockScreenView: View {
 
 /// "1:23 / 3:54". While playing, the elapsed part is a SwiftUI timer that ticks on its own —
 /// the app pushes only on line changes, never once a second. Hidden when the length is unknown.
+/// CarPlay's song row: title — artist and the time, giving up the least first when the box is narrow:
+/// the total time, then the artist, then the title's size; the time always shows whole.
+struct SongRow: View {
+    let state: LyricsActivityAttributes.ContentState
+
+    var body: some View {
+        let both = Text("\(state.title) — \(state.artist)"), title = Text(state.title)
+        ViewThatFits(in: .horizontal) {
+            row(both, compact: false)
+            row(both, compact: true)
+            row(title, compact: false)
+            row(title, compact: true)
+            row(title, compact: true, shrink: true)
+        }
+    }
+
+    private func row(_ text: Text, compact: Bool, shrink: Bool = false) -> some View {
+        HStack(spacing: 6) {
+            text.lineLimit(1).minimumScaleFactor(shrink ? 0.6 : 1).layoutPriority(shrink ? 0 : 1)
+            Spacer(minLength: 0)
+            SongTime(state: state, compact: compact).fixedSize()
+        }
+    }
+}
+
 struct SongTime: View {
     let state: LyricsActivityAttributes.ContentState
+    /// Just the elapsed time, no "/ total".
+    var compact = false
 
     var body: some View {
         if let durationMs = state.durationMs, durationMs > 0 {
             let total = Self.clock(durationMs)
-            if let start = state.songStart {
-                Text("\(Text(timerInterval: start...start.addingTimeInterval(Double(durationMs) / 1000), countsDown: false)) / \(total)")
+            // A live timer Text takes all the width it's offered in a Live Activity: on CarPlay it pushed
+            // the song and artist off the row (Akshat, 2026-11-27). So the row sees a hidden copy of the
+            // widest it gets ("4:29 / 4:29", digits monospaced) and the live time sits on top of it.
+            let tail = compact ? "" : " / \(total)"
+            Text("\(total)\(tail)")
+                .monospacedDigit()
+                .hidden()
+                .overlay(alignment: .trailing) {
+                    Group {
+                        if let start = state.songStart {
+                            Text("\(Text(timerInterval: start...start.addingTimeInterval(Double(durationMs) / 1000), countsDown: false))\(tail)")
+                        } else {
+                            Text("\(Self.clock(state.pausedPositionMs ?? 0))\(tail)")
+                        }
+                    }
                     .monospacedDigit()
-            } else {
-                Text("\(Self.clock(state.pausedPositionMs ?? 0)) / \(total)")
-                    .monospacedDigit()
-            }
+                    .lineLimit(1)
+                    .multilineTextAlignment(.trailing)
+                }
         }
     }
 
@@ -272,16 +323,18 @@ struct ClockedText: View {
                 .minimumScaleFactor(0.6)
                 .contentTransition(.interpolate)
         } else {
-            // Wipe sweeps the new line in left → right. Slide and Karaoke cut: the old line goes at the
-            // change, the new one lands `LineHop.time` later, after its slide frames (LineHop).
+            // Wipe sweeps the new line in left → right. Slide and Karaoke cut at the change. (A stop-motion
+            // slide between the rows didn't draw on CarPlay, which showed only the blank between the lines,
+            // and its ~60 extra timers may have fed the freezes: removed 2026-11-27.)
             let wipe = style == .wipe
             ZStack(alignment: .leading) {
-                ForEach(lines.indices, id: \.self) { i in
+                ForEach(Keyed.slots(lines)) { slot in
+                    let i = slot.i
                     line(i)
                         .mask {
                             if i == 0 && !revealFirst { Color.black }
                             else if wipe { Step(at: lines[i].at, duration: 0.4) }
-                            else { Step(at: lines[i].at.addingTimeInterval(LineHop.time), duration: 0.005) }
+                            else { Step(at: lines[i].at, duration: 0.005) }
                         }
                         .mask {
                             // Hidden once the next line has come in.
@@ -369,48 +422,58 @@ struct NextLine: View {
     }
 }
 
-/// The slide on CarPlay, stop-motion. Only timers animate in a Live Activity (a custom progress style
-/// gets no live value there), so nothing can move: instead the line is drawn `frames` times between
-/// the lower row (small) and the top row (big), each copy shown for its slice of `time`, easing out
-/// like Apple Music's. Both rows are empty meanwhile (ClockedText and NextLine switch at `time`), so
-/// one copy shows at any instant. A single halfway copy read as a jump, not a slide (Akshat, 2026-11-26).
-/// Each copy is a Text and two timers, so only the next `ahead` changes get frames: the whole window's
-/// worth cost too much CPU on 2026-11-16; later ones cut until the next push moves the window.
-struct LineHop: View {
-    let lines: [LyricsActivityAttributes.TimedLine]
-    let big: CGFloat
-    let small: CGFloat
-    static let time = 0.3
-    static let frames = 5
-    static let ahead = 6
+/// Settings › Diagnostics › CarPlay Update Test: a numbered update every 2s that slides up the way Apple
+/// Music's lyrics do, beside a live clock. On the car it shows whether a pushed animation plays, and how
+/// late updates land: update N was sent at 2N seconds, the clock shows the time now.
+struct UpdateTestCard: View {
+    let state: LyricsActivityAttributes.ContentState
+    let n: Int
 
     var body: some View {
-        let rowStep = LyricFit.font(big).lineHeight + 2 // VStack spacing 2 between the rows
-        let slice = Self.time / Double(Self.frames)
-        ZStack(alignment: .topLeading) {
-            ForEach(Array(lines.prefix(Self.ahead).indices), id: \.self) { i in
-                ForEach(1...Self.frames, id: \.self) { k in
-                    let p = Self.progress(k)
-                    let from = lines[i].at.addingTimeInterval(Double(k - 1) * slice)
-                    // Full width like the rows: a timer bar's fill stops short of its frame's ends, which
-                    // cut a tight frame's last letter. Masked first, then moved, so the mask moves with it.
-                    Text(lines[i].text)
-                        .font(.lyric(small + (big - small) * p))
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .opacity(NextLine.opacity + (1 - NextLine.opacity) * p)
-                        .mask { Step(at: from, duration: 0.005) }
-                        .mask { Step(at: from.addingTimeInterval(slice), duration: 0.005, inverted: true) }
-                        .offset(y: rowStep * (1 - p))
+        VStack(alignment: .leading, spacing: 6) {
+            // The lyrics scroll, tried on numbers: three rows keyed by number, so each update moves every
+            // row up one place (the next one growing into the current spot), drops the top one and brings
+            // a new one in at the bottom. A lone `.push` transition only drifted a few points (2026-11-27).
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach([n, n + 1, n + 2], id: \.self) { k in
+                    Text("Update \(k)")
+                        .font(.lyric(k == n ? 20 : 15))
+                        .opacity(k == n ? 1 : NextLine.opacity)
+                        .transition(.asymmetric(insertion: .move(edge: .bottom).combined(with: .opacity),
+                                                removal: .move(edge: .top).combined(with: .opacity)))
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 8) {
+                let sent = (state.pausedPositionMs ?? 2000 * n) / 1000 // when the app pushed it
+                Text(String(format: "sent %d:%02d", sent / 60, sent % 60))
+                Spacer(minLength: 0)
+                if let start = state.songStart {
+                    Text("now")
+                    Text(timerInterval: start...start.addingTimeInterval(3600), countsDown: false)
+                }
+            }
+            .font(.caption.monospacedDigit())
+            .opacity(0.8)
         }
+        .animation(.smooth(duration: 0.45), value: n)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .clipped()
     }
+}
 
-    /// How far frame k (1…frames) is from the lower row (0) to the top row (1), easing out.
-    static func progress(_ k: Int) -> Double {
-        let t = Double(k) / Double(frames + 1)
-        return 1 - (1 - t) * (1 - t)
+/// Views keyed by line (`TimedLine.key`) rather than by place in the window, so a push that moves the
+/// window leaves the lines on screen untouched instead of animating each into the next one's text.
+enum Keyed {
+    struct Slot: Identifiable { let i: Int; let id: String }
+    static func slots(_ lines: [LyricsActivityAttributes.TimedLine]) -> [Slot] {
+        var seen = Set<String>()
+        return lines.indices.map { i in
+            let key = lines[i].key
+            return Slot(i: i, id: seen.insert(key).inserted ? key : "\(key)#\(i)") // a repeat keeps a unique id
+        }
     }
 }
 

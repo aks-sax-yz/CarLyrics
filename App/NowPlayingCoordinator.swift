@@ -236,6 +236,9 @@ final class NowPlayingCoordinator: ObservableObject {
         appleMusic.start()
         keepAlive.start() // location keep-alive runs in every mode
         youTube.start()
+        #if targetEnvironment(simulator)
+        if ProcessInfo.processInfo.arguments.contains("-updateTest"), updateTestUntil == nil { runUpdateTest() }
+        #endif
         handleCarPlayRouteChange()
         guard loopTask == nil else { return }
         EventLog.log("app start state=\(Self.appState) widgetGroup=\(AppGroup.url != nil) build=\(Bundle.main.infoDictionary?["CFBundleVersion"] ?? "?") mode=\(sourceMode.rawValue) carplay=\(isCarPlayConnected)")
@@ -370,6 +373,45 @@ final class NowPlayingCoordinator: ObservableObject {
         refreshActivityDiagnostics()
     }
 
+    // MARK: CarPlay update test
+
+    /// Settings › Diagnostics › CarPlay Update Test: for 60s the activity shows a numbered card, pushed
+    /// every 2s, that slides up like Apple Music's lyrics beside a live clock. Seen on the car, it shows
+    /// whether pushed animations play there and how late pushes land (the 2026-11-14 drive saw 10–30s),
+    /// which decides whether CarPlay can get a real per-line scroll.
+    @Published private(set) var updateTestUntil: Date?
+    private var updateTestStart = Date.distantPast
+    private var updateTestLast = -1
+
+    func runUpdateTest() {
+        updateTestStart = Date()
+        updateTestUntil = updateTestStart.addingTimeInterval(60)
+        updateTestLast = -1
+        EventLog.log("update test: start carplay=\(isCarPlayConnected)")
+    }
+
+    /// One step of the update test; true while it runs.
+    private func updateTestTick(_ now: Date) async -> Bool {
+        guard let until = updateTestUntil else { return false }
+        guard now < until else {
+            updateTestUntil = nil
+            EventLog.log("update test: done")
+            return false
+        }
+        let n = Int(now.timeIntervalSince(updateTestStart) / 2)
+        guard n != updateTestLast else { return true }
+        updateTestLast = n
+        var state = idleState
+        state.title = "CarPlay Update Test"
+        state.test = n
+        state.songStart = updateTestStart
+        state.pausedPositionMs = Int(now.timeIntervalSince(updateTestStart) * 1000) // the card's "sent" time
+        await liveActivity.ensureActivity(songId: track?.identityKey ?? "idle", initial: state)
+        await liveActivity.update(state)
+        EventLog.log("update test: #\(n) pushed")
+        return true
+    }
+
     /// Becoming active swaps in a fresh Live Activity if the current one is a leftover or has
     /// been through the background — so a frozen widget recovers just by opening the app (no
     /// clearing it, no force-quit). See `LiveActivityController.restart()`.
@@ -430,6 +472,7 @@ final class NowPlayingCoordinator: ObservableObject {
         }
         refreshActivityDiagnostics()
         heartbeatIfDue(now)
+        if await updateTestTick(now) { return } // the lyrics wait while the update test runs
 
         guard let playback = await resolvePlayback() else {
             missCount += 1
@@ -839,7 +882,9 @@ final class NowPlayingCoordinator: ObservableObject {
         -> LyricsActivityAttributes.ContentState {
         let duration = playback.track.durationMs
         var start: Date?
-        if playback.isPlaying, duration != nil {
+        // No clock while YouTube Music's position is unknown: it would move every tick (5,122 times
+        // on the 2026-11-26 drive) and run from a guess.
+        if playback.isPlaying, duration != nil, !positionUnknown {
             let steady = Self.steadySongStart(previous: songStartAnchor,
                                               candidate: Date().addingTimeInterval(-Double(positionMs) / 1000))
             if let old = songStartAnchor, steady != old, !playback.track.isDifferentSong(from: anchorTrack) {

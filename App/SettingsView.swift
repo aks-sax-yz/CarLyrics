@@ -240,6 +240,14 @@ struct DiagnosticsView: View {
     var body: some View {
         List {
             Section {
+                Button(coordinator.updateTestUntil == nil ? "Run CarPlay Update Test" : "Update Test Running…") {
+                    coordinator.runUpdateTest()
+                }
+                .disabled(coordinator.updateTestUntil != nil)
+            } footer: {
+                Text("For 60 seconds the lyrics card shows \u{201C}Update 1, 2, 3…\u{201D}, one every 2 seconds, sliding up like Apple Music's lyrics, next to a live clock. Watch it on CarPlay: if each update slides in and \u{201C}sent\u{201D} stays within a second of \u{201C}now\u{201D}, CarPlay can get the real scroll.")
+            }
+            Section {
                 LabeledContent("Background", value: keepAliveLabel)
                 LabeledContent("Location update", value: age(coordinator.lastLocationUpdate))
                 LabeledContent("CarPlay", value: coordinator.isCarPlayConnected ? "Connected" : "Disconnected")
