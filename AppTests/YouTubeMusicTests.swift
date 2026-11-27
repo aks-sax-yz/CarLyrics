@@ -117,10 +117,11 @@ final class YouTubeMusicTests: XCTestCase {
         XCTAssertTrue(tl.history(song("b"), at: at(1.3), lagMs: 3_000))
         XCTAssertEqual(tl.positionMs(at: at(10)), 13_000)
         XCTAssertTrue(tl.signalTimed)
-        tl.seeked(toMs: 20_000, at: at(12))
+        tl.resynced(toMs: 12_000, at: at(10)) // the line being sung, a second behind the clock
         XCTAssertFalse(tl.signalTimed)
-        XCTAssertEqual(YouTubeMusicSource.startLag(fromSamples: [3_100, 2_900, 9_000]), 3_100)
-        XCTAssertEqual(YouTubeMusicSource.startLag(fromSamples: [12_000]), 6_000)
+        XCTAssertEqual(tl.positionMs(at: at(20)), 22_000)
+        XCTAssertEqual(YouTubeMusicSource.lag(fromSamples: [3_100, 2_900, 9_000]), 3_100)
+        XCTAssertEqual(YouTubeMusicSource.lag(fromSamples: [12_000]), 6_000)
     }
 
     func testRelaunchNeverGuesses() {
