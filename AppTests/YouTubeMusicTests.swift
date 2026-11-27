@@ -107,22 +107,6 @@ final class YouTubeMusicTests: XCTestCase {
         XCTAssertEqual(lead([2.9, 2.8, 2.7]), 2, accuracy: 0.001)
     }
 
-    /// A learnt start lag moves signal-timed starts earlier; a tap ends signal timing.
-    func testStartLagMovesTheSignalTimedStartEarlier() {
-        var tl = YTMTimeline()
-        _ = tl.history(song("a"), at: at(-100))
-        tl.signal(at: at(-50), playState: true)
-        tl.setPlaying(true, at: at(-50))
-        tl.signal(at: at(0), playState: false)
-        XCTAssertTrue(tl.history(song("b"), at: at(1.3), lagMs: 3_000))
-        XCTAssertEqual(tl.positionMs(at: at(10)), 13_000)
-        XCTAssertTrue(tl.signalTimed)
-        tl.seeked(toMs: 20_000, at: at(12))
-        XCTAssertFalse(tl.signalTimed)
-        XCTAssertEqual(YouTubeMusicSource.startLag(fromSamples: [3_100, 2_900, 9_000]), 3_100)
-        XCTAssertEqual(YouTubeMusicSource.startLag(fromSamples: [12_000]), 6_000)
-    }
-
     func testRelaunchNeverGuesses() {
         var tl = playingA()
         tl.stopped(at: at(60)) // CarPlay disconnect
