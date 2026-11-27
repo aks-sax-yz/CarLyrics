@@ -34,6 +34,9 @@ struct YTMTimeline: Codable, Equatable {
     private(set) var lastSignal = Date.distantPast
     /// When `song` became the song.
     private var acceptedAt = Date.distantPast
+    /// The same moment, kept across relaunches (`acceptedAt` isn't): Auto only lets YouTube Music in
+    /// for a song newer than Apple Music's or Spotify's last play.
+    private(set) var songSince: Date?
     /// Songs played just before this one. History flips back to them for up to ~25 s after a change
     /// (2026-11-26 tests), so returning to one needs a fresh signal (a "previous" tap sends one).
     private var recent: [String] = []
@@ -82,22 +85,24 @@ struct YTMTimeline: Codable, Equatable {
         let timed = !fresh && now.timeIntervalSince(lastSignal) < 45
         song = top
         acceptedAt = now
+        songSince = now
         suspect = nil
         start = playing && timed ? lastSignal : nil
         pausedMs = nil
         return true
     }
 
-    /// The song ran out while audio kept playing: YouTube Music repeated it or moved on (history then
-    /// says which, timed from the same signal). Start over from the signal at the change, else from the
-    /// end: on 2026-11-27 a repeated song sat on its last line for 77 min.
+    /// The song ran out while audio kept playing: with a signal at the change, YouTube Music repeated it
+    /// or moved on (history then says which, timed from the same signal), so start over from it. With
+    /// none, the position is unknown: "other audio" isn't proof it's YouTube Music (2026-11-27: it stayed
+    /// on for hours with Apple Music paused, and guessing a restart looped a song nobody played).
     /// Then, 4 s after an unexplained signal: the song was dragged or restarted, so its position is unknown.
     mutating func settle(at now: Date) {
         if playing, let s = start, let d = song?.durationMs {
             let end = s.addingTimeInterval(Double(d) / 1000)
             if now > end {
                 let changed = lastSignal > end.addingTimeInterval(-3) && lastSignal.timeIntervalSince(ownSeekAt) > 2
-                start = changed ? lastSignal : end
+                start = changed ? lastSignal : nil
                 suspect = nil
             }
         }
@@ -141,6 +146,7 @@ final class YouTubeMusicSource: ObservableObject {
     @Published private(set) var isSignedIn = false
     /// False after a drag inside YouTube Music (or a song joined midway): the lyrics ask for a tap.
     @Published private(set) var positionKnown = true
+    var songSince: Date? { timeline.songSince }
 
     private var timeline: YTMTimeline {
         didSet { if timeline != oldValue { save() } }

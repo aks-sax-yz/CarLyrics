@@ -178,6 +178,10 @@ final class NowPlayingCoordinator: ObservableObject {
     /// Consecutive ticks with nothing playing. Debounces `clear()` so a 1-2s track-change gap
     /// (Apple Music briefly reports no item between songs) doesn't tear down the Live Activity.
     private var missCount = 0
+    /// When Apple Music or Spotify last said it was playing, kept across launches (see `resolvePlayback`).
+    private var knownSourcePlayedAt = UserDefaults.standard.object(forKey: "auto.knownSourcePlayedAt") as? Date ?? .distantPast {
+        didSet { UserDefaults.standard.set(knownSourcePlayedAt, forKey: "auto.knownSourcePlayedAt") }
+    }
     private var lastSpotifyPoll: Date?
     private var spotifyAnchor: PlaybackState?
     private var spotifyStarts: [Date] = []
@@ -258,6 +262,11 @@ final class NowPlayingCoordinator: ObservableObject {
                         EventLog.log("system \(label): thermal=\(ProcessInfo.processInfo.thermalState.rawValue) lowpower=\(ProcessInfo.processInfo.isLowPowerModeEnabled) mem=\(os_proc_available_memory() / 1_048_576)MBfree")
                     }
                 }
+            }
+            // Swiped away in the app switcher: end the location session too, or iOS keeps its
+            // Dynamic Island indicator (which reopens the app) after the app is gone (2026-11-27).
+            _ = center.addObserver(forName: UIApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.keepAlive.stop() }
             }
             // Screen off/on, to test whether freezes start when the display goes fully dark
             // (Akshat's lead, 2026-11-19). ponytail: SpringBoard's Darwin notification, not public
@@ -481,7 +490,8 @@ final class NowPlayingCoordinator: ObservableObject {
         }
         missCount = 0
 
-        if playback.track.isDifferentSong(from: track) {
+        // The same song on another service is a new track: its lyrics, art and tap-to-jump differ.
+        if playback.track.isDifferentSong(from: track) || playback.track.source != track?.source {
             track = playback.track
             currentSongHasOwnOffset = songOffsets[playback.track.identityKey] != nil
             userOffsetMs = songOffsets[playback.track.identityKey] ?? defaultOffsetMs
@@ -521,10 +531,14 @@ final class NowPlayingCoordinator: ObservableObject {
         case .auto:
             // Whatever is playing: Apple Music (a cheap local read), Spotify, then YouTube Music, which
             // is only looked at when neither plays (it can't tell apps apart). Paused: the last one.
-            if let am = appleMusic.sampleNow(), am.isPlaying { return am }
+            // YouTube Music counts only for a song that reached its history after Apple Music or Spotify
+            // last played: on 2026-11-27 iOS reported other audio for hours with Apple Music paused,
+            // and last night's YouTube Music song took the lyrics each time Apple Music paused or changed song.
+            if let am = appleMusic.sampleNow(), am.isPlaying { knownSourcePlayedAt = Date(); return am }
             let sp = spotify.isLoggedIn ? await spotifyPlayback() : nil
-            if let sp, sp.isPlaying { return sp }
-            if let yt = youTube.sampleNow(), yt.isPlaying || track?.source == .youtubeMusic { return yt }
+            if let sp, sp.isPlaying { knownSourcePlayedAt = Date(); return sp }
+            if let yt = youTube.sampleNow(), (youTube.songSince ?? .distantPast) > knownSourcePlayedAt,
+               yt.isPlaying || track?.source == .youtubeMusic { return yt }
             return sp ?? appleMusic.sampleNow()
         #if targetEnvironment(simulator)
         case .demo:

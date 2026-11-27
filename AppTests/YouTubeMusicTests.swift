@@ -66,13 +66,16 @@ final class YouTubeMusicTests: XCTestCase {
         XCTAssertEqual(tl.positionMs(at: at(41)), 21_000)
     }
 
-    func testASongThatRunsOutStartsOverFromTheSignalOrItsEnd() {
+    func testASongThatRunsOutStartsOverOnlyFromASignal() {
         var tl = playingA() // a2 from t0, 200 s long
+        XCTAssertEqual(tl.songSince, at(1.3))
         tl.signal(at: at(200.6), playState: false) // repeat
         tl.settle(at: at(201))
         XCTAssertEqual(tl.positionMs(at: at(210.6)), 10_000)
-        tl.settle(at: at(401)) // no signal this time: from its end
-        XCTAssertEqual(tl.positionMs(at: at(410.6)), 10_000)
+        tl.settle(at: at(401)) // no signal this time: other audio isn't proof, so unknown
+        XCTAssertFalse(tl.positionKnown)
+        tl.relaunched()
+        XCTAssertEqual(tl.songSince, at(1.3)) // Auto still knows how old this song is
 
         var early = playingA()
         early.signal(at: at(199), playState: true) // the change, a second before our clock's end
