@@ -884,9 +884,13 @@ final class NowPlayingCoordinator: ObservableObject {
         var start: Date?
         // No clock while YouTube Music's position is unknown: it would move every tick (5,122 times
         // on the 2026-11-26 drive) and run from a guess.
-        if playback.isPlaying, duration != nil, !positionUnknown {
-            let steady = Self.steadySongStart(previous: songStartAnchor,
-                                              candidate: Date().addingTimeInterval(-Double(positionMs) / 1000))
+        if playback.isPlaying, let duration, !positionUnknown {
+            // Past the end the position stays at the duration, so the clock it implies moves every tick:
+            // that pushed once a second for 36 min (2026-11-27) until iOS ended the activity. Hold it.
+            let candidate = Date().addingTimeInterval(-Double(positionMs) / 1000)
+            let pinned = positionMs >= duration && !playback.track.isDifferentSong(from: anchorTrack)
+            let steady = pinned ? songStartAnchor ?? candidate
+                : Self.steadySongStart(previous: songStartAnchor, candidate: candidate)
             if let old = songStartAnchor, steady != old, !playback.track.isDifferentSong(from: anchorTrack) {
                 EventLog.log("anchor moved \(Int(steady.timeIntervalSince(old) * 1000))ms")
             }

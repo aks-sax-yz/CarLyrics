@@ -66,6 +66,22 @@ final class YouTubeMusicTests: XCTestCase {
         XCTAssertEqual(tl.positionMs(at: at(41)), 21_000)
     }
 
+    func testASongThatRunsOutStartsOverFromTheSignalOrItsEnd() {
+        var tl = playingA() // a2 from t0, 200 s long
+        tl.signal(at: at(200.6), playState: false) // repeat
+        tl.settle(at: at(201))
+        XCTAssertEqual(tl.positionMs(at: at(210.6)), 10_000)
+        tl.settle(at: at(401)) // no signal this time: from its end
+        XCTAssertEqual(tl.positionMs(at: at(410.6)), 10_000)
+
+        var early = playingA()
+        early.signal(at: at(199), playState: true) // the change, a second before our clock's end
+        early.settle(at: at(200.2))
+        early.settle(at: at(205)) // explained: no drag
+        XCTAssertEqual(early.positionMs(at: at(209)), 10_000)
+        XCTAssertTrue(early.positionKnown)
+    }
+
     func testRelaunchNeverGuesses() {
         var tl = playingA()
         tl.stopped(at: at(60)) // CarPlay disconnect

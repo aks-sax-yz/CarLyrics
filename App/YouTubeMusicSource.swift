@@ -88,8 +88,19 @@ struct YTMTimeline: Codable, Equatable {
         return true
     }
 
-    /// 4 s after an unexplained signal: the song was dragged or restarted, so its position is unknown.
+    /// The song ran out while audio kept playing: YouTube Music repeated it or moved on (history then
+    /// says which, timed from the same signal). Start over from the signal at the change, else from the
+    /// end: on 2026-11-27 a repeated song sat on its last line for 77 min.
+    /// Then, 4 s after an unexplained signal: the song was dragged or restarted, so its position is unknown.
     mutating func settle(at now: Date) {
+        if playing, let s = start, let d = song?.durationMs {
+            let end = s.addingTimeInterval(Double(d) / 1000)
+            if now > end {
+                let changed = lastSignal > end.addingTimeInterval(-3) && lastSignal.timeIntervalSince(ownSeekAt) > 2
+                start = changed ? lastSignal : end
+                suspect = nil
+            }
+        }
         guard let s = suspect, now.timeIntervalSince(s) >= 4 else { return }
         suspect = nil
         start = nil
@@ -184,6 +195,7 @@ final class YouTubeMusicSource: ObservableObject {
     private func signal(playState: Bool) {
         let now = Date()
         timeline.signal(at: now, playState: playState)
+        EventLog.log("media signal \(playState ? "playing changed" : "controls changed")")
         burstUntil = now.addingTimeInterval(30) // a new song reaches history within seconds: look every second
         lastPoll = .distantPast
     }
