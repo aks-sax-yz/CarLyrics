@@ -198,47 +198,6 @@ final class YouTubeMusicSource: ObservableObject {
                 MainActor.assumeIsolated { YouTubeMusicSource.shared.signal(playState: playState) }
             }
         }
-        // Diagnostic (2026-11-28): after a skip YouTube Music's notice comes 1.4–3.5s before the music
-        // (it loads first), so which of these, if any, marks the audio really starting? Logged only.
-        for name in Self.probedSignals {
-            var token: Int32 = 0
-            notify_register_dispatch(name, &token, .main) { _ in
-                MainActor.assumeIsolated {
-                    EventLog.log("media signal* \(name.split(separator: ".").last ?? "")")
-                    YouTubeMusicSource.shared.sampleAudioFlags()
-                }
-            }
-        }
-    }
-
-    private static let probedSignals = [
-        "com.apple.MediaRemote.nowPlayingActivePlayersIsPlayingDidChange", "com.apple.MediaRemote.activePlayerPathDidChange",
-        "com.apple.mediaremote.electedPlayerDidChange", "com.apple.MRMediaRemote.playbackSpeedDidChange",
-        "com.apple.MRMediaRemote.elapsedTimeDidChange", "com.apple.mediaremote.proactiveSystemEndpointDidStartPlaying",
-        "com.apple.MediaRemote.nowPlayingInfoDidChange", "com.apple.MediaRemote.nowPlayingApplicationDidChange",
-        "com.apple.mediaremote.recommendedSystemEndpointDidChange", "com.apple.mediaremote.proactiveRecommendedPlayerDidChange",
-    ]
-    private var flagsUntil = Date.distantPast
-    private var flagSampler: Task<Void, Never>?
-
-    /// Diagnostic: for 8s after any media notice, both of iOS's other-audio flags every 50ms, logged when
-    /// they change (does either switch only once the music actually plays?).
-    func sampleAudioFlags() {
-        flagsUntil = Date().addingTimeInterval(8)
-        guard flagSampler == nil else { return }
-        flagSampler = Task { @MainActor [weak self] in
-            var last: (Bool, Bool)?
-            while let self, Date() < self.flagsUntil {
-                let session = AVAudioSession.sharedInstance()
-                let now = (session.isOtherAudioPlaying, session.secondaryAudioShouldBeSilencedHint)
-                if last.map({ $0 != now }) ?? true {
-                    EventLog.log("audio other=\(now.0) silenceHint=\(now.1)")
-                    last = now
-                }
-                try? await Task.sleep(for: .milliseconds(50))
-            }
-            self?.flagSampler = nil
-        }
     }
 
     private func signal(playState: Bool) {
@@ -246,7 +205,6 @@ final class YouTubeMusicSource: ObservableObject {
         timeline.signal(at: now, playState: playState)
         if playState { lastPlaySignal = now }
         EventLog.log("media signal \(playState ? "playing changed" : "controls changed")")
-        sampleAudioFlags()
         burstUntil = now.addingTimeInterval(30) // a new song reaches history within seconds: look every second
         lastPoll = .distantPast
     }
@@ -290,9 +248,9 @@ final class YouTubeMusicSource: ObservableObject {
         Task {
             defer { polling = false }
             do {
-                guard let (top, playlists) = try await Self.historyTop() else { return }
+                guard let top = try await Self.historyTop() else { return }
                 if timeline.history(top, at: Date()) {
-                    EventLog.log("youtube music song \"\(top.title)\" \(timeline.positionKnown ? "timed from its start signal" : "position unknown") playlists=\(playlists)")
+                    EventLog.log("youtube music song \"\(top.title)\" \(timeline.positionKnown ? "timed from its start signal" : "position unknown")")
                 }
                 lastError = nil
             } catch {
@@ -314,7 +272,7 @@ final class YouTubeMusicSource: ObservableObject {
 
     /// The newest song in YouTube Music's history, the way music.youtube.com asks for it (InnerTube
     /// `FEmusic_history`, signed with the login's SAPISID cookie).
-    private static func historyTop() async throws -> (YTMTimeline.Song, [String])? {
+    private static func historyTop() async throws -> YTMTimeline.Song? {
         let jar = await cookies()
         guard let sapisid = (jar.first { $0.name == "__Secure-3PAPISID" } ?? jar.first { $0.name == "SAPISID" })?.value else {
             throw HistoryError.signedOut
@@ -341,9 +299,7 @@ final class YouTubeMusicSource: ObservableObject {
         ] as [String: Any])
         let (data, response) = try await URLSession.shared.data(for: r)
         switch (response as? HTTPURLResponse)?.statusCode ?? 0 {
-        case 200:
-            let json = try JSONSerialization.jsonObject(with: data)
-            return song(fromHistory: json).map { ($0, playlists(fromHistory: json)) }
+        case 200: return song(fromHistory: try JSONSerialization.jsonObject(with: data))
         case 401, 403: throw HistoryError.signedOut
         case let status: throw HistoryError.http(status)
         }
@@ -416,20 +372,6 @@ final class YouTubeMusicSource: ObservableObject {
             for v in a { if let found = firstString(in: v, key: key, prefix: prefix) { return found } }
         }
         return nil
-    }
-
-    /// Diagnostic: the playlist ids in the newest history entry (does it say what queue it played from?).
-    nonisolated static func playlists(fromHistory json: Any) -> [String] {
-        guard let item = first("musicResponsiveListItemRenderer", in: json) else { return [] }
-        var found: [String] = []
-        func walk(_ o: Any) {
-            if let d = o as? [String: Any] {
-                if let p = d["playlistId"] as? String, !found.contains(p) { found.append(p) }
-                d.values.forEach(walk)
-            } else if let a = o as? [Any] { a.forEach(walk) }
-        }
-        walk(item)
-        return found
     }
 
     nonisolated static func song(fromHistory json: Any) -> YTMTimeline.Song? {
