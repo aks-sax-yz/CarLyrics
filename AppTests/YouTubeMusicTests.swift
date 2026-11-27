@@ -57,6 +57,38 @@ final class YouTubeMusicTests: XCTestCase {
         XCTAssertEqual(tl.positionMs(at: at(40)), 70_000)
     }
 
+    /// 2026-11-28 log: iOS's other-audio flag stayed on through a YouTube Music pause (DIE TRYING, 02:29),
+    /// so the place was lost and the resume asked for a tap.
+    func testAPauseTheFlagMissesKeepsThePlaceForTheResume() {
+        var tl = playingA()
+        tl.signal(at: at(20), playState: true) // paused; the flag stays on
+        tl.setPlaying(true, at: at(20.5))
+        tl.settle(at: at(24.1))
+        XCTAssertFalse(tl.positionKnown) // it may have been a drag: still ask
+        XCTAssertEqual(tl.positionMs(at: at(30)), 20_000)
+        tl.setPlaying(true, at: at(35)) // the flag alone doesn't resume
+        XCTAssertEqual(tl.positionMs(at: at(36)), 20_000)
+        tl.signal(at: at(40), playState: true) // play
+        tl.setPlaying(true, at: at(40.5))
+        XCTAssertTrue(tl.positionKnown)
+        XCTAssertEqual(tl.positionMs(at: at(50)), 30_000)
+    }
+
+    /// Back and forth with Apple Music (02:40–02:43): it stops YouTube Music, and its own signals don't resume it.
+    func testAppleMusicInBetweenKeepsYouTubeMusicsPlace() {
+        var tl = playingA() // a2 from t0
+        tl.signal(at: at(60), playState: true) // Apple Music starts
+        tl.setPlaying(false, at: at(60.4)) // seen playing: YouTube Music stopped
+        tl.signal(at: at(90), playState: true) // Apple Music paused
+        tl.setPlaying(true, at: at(90.5), otherSourceAt: at(89.8))
+        tl.settle(at: at(95))
+        XCTAssertEqual(tl.positionMs(at: at(100)), 60_000)
+        XCTAssertTrue(tl.positionKnown)
+        tl.signal(at: at(120), playState: true) // YouTube Music plays again
+        tl.setPlaying(true, at: at(120.5), otherSourceAt: at(89.8))
+        XCTAssertEqual(tl.positionMs(at: at(130)), 70_000)
+    }
+
     func testSlowHistoryAfterASkipStillTimesTheSongFromTheSkip() {
         var tl = playingA()
         tl.signal(at: at(20), playState: true)

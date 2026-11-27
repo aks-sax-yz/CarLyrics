@@ -547,12 +547,13 @@ final class NowPlayingCoordinator: ObservableObject {
         case .auto:
             // Whatever is playing: Apple Music (a cheap local read), Spotify, then YouTube Music, which
             // is only looked at when neither plays (it can't tell apps apart). Paused: the last one.
-            if let am = appleMusic.sampleNow(), am.isPlaying { knownSourcePlayedAt = Date(); return am }
+            // Only one of them plays at a time, so Apple Music or Spotify playing means YouTube Music stopped.
+            if let am = appleMusic.sampleNow(), am.isPlaying { knownSourcePlayedAt = Date(); youTube.otherPlaying(); return am }
             let sp = spotify.isLoggedIn ? await spotifyPlayback() : nil
-            if let sp, sp.isPlaying { knownSourcePlayedAt = Date(); return sp }
-            if let yt = youTube.sampleNow(),
-               Self.youTubeMayLead(songSince: youTube.songSince, playSignal: youTube.lastPlaySignal,
-                                   knownSourceAt: max(knownSourcePlayedAt, appleMusic.changedAt)),
+            if let sp, sp.isPlaying { knownSourcePlayedAt = Date(); youTube.otherPlaying(); return sp }
+            let knownAt = max(knownSourcePlayedAt, appleMusic.changedAt)
+            if let yt = youTube.sampleNow(otherSourceAt: knownAt),
+               Self.youTubeMayLead(songSince: youTube.songSince, playSignal: youTube.lastPlaySignal, knownSourceAt: knownAt),
                yt.isPlaying || track?.source == .youtubeMusic { return yt }
             return sp ?? appleMusic.sampleNow()
         #if targetEnvironment(simulator)

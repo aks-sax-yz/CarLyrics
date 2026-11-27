@@ -12,9 +12,10 @@ import CarLyricsCore
 /// - **Which song**: the newest entry in YouTube Music's history, 1–20 s after the song starts.
 /// - **Whether** anything plays: AVAudioSession's other-audio flag.
 /// A new song is timed from the signal before it reached history, and pauses and resumes from their
-/// signals. A drag inside YouTube Music shows up as an unexplained "playing changed" signal (or not
-/// at all), never as a position. The position is then unknown until a lyric line is tapped (which
-/// jumps the song there) or the next song starts.
+/// signals. iOS's other-audio flag stays on through YouTube Music pauses (and while Apple Music plays:
+/// 2026-11-28), so a resume needs a signal after the stop that Apple Music or Spotify didn't cause, and an
+/// unexplained "playing changed" (a pause the flag missed, or a drag, which never shows as a position)
+/// keeps the place from the signal for the resume while the lyrics ask for a tap.
 struct YTMTimeline: Codable, Equatable {
     struct Song: Codable, Equatable {
         var id: String
@@ -43,10 +44,14 @@ struct YTMTimeline: Codable, Equatable {
     /// A "playing changed" signal that a pause, a resume or a new song may still explain.
     private var suspect: Date?
     private var ownSeekAt = Date.distantPast
+    /// When it last stopped (a pause, Apple Music or Spotify starting, CarPlay disconnecting).
+    private var pausedAt = Date.distantPast
+    /// Stopped on an unexplained signal: the place is kept for the resume, but it may have been a drag.
+    private var guessed = false
     /// The first history answer after launch may change the song without a signal.
     private var fresh = true
 
-    var positionKnown: Bool { song != nil && (playing ? start != nil : pausedMs != nil) }
+    var positionKnown: Bool { song != nil && !guessed && (playing ? start != nil : pausedMs != nil) }
 
     func positionMs(at now: Date) -> Int? {
         playing ? start.map { Int(now.timeIntervalSince($0) * 1000) } : pausedMs
@@ -59,18 +64,23 @@ struct YTMTimeline: Codable, Equatable {
         if playState, t.timeIntervalSince(ownSeekAt) > 2 { suspect = t } // our own jump is no drag
     }
 
-    mutating func setPlaying(_ now: Bool, at t: Date) {
+    /// `otherSourceAt`: when Apple Music or Spotify was last seen playing or changing; their signals
+    /// aren't YouTube Music's resume. Also called with false while they play (only one app plays).
+    mutating func setPlaying(_ now: Bool, at t: Date, otherSourceAt: Date = .distantPast) {
         guard now != playing else { return }
         // A signal just before is the exact moment. None since launch: it happened while Car Lyrics
         // wasn't running, so the position is unknown.
         let seen = lastSignal != .distantPast
-        let at = t.timeIntervalSince(lastSignal) < 3 ? lastSignal : t
         if now {
-            start = seen ? pausedMs.map { at.addingTimeInterval(-Double($0) / 1000) } : nil
+            guard !seen || (lastSignal > pausedAt && lastSignal > otherSourceAt.addingTimeInterval(2)) else { return }
+            start = seen ? pausedMs.map { lastSignal.addingTimeInterval(-Double($0) / 1000) } : nil
             pausedMs = nil
+            guessed = false
         } else {
+            let at = t.timeIntervalSince(lastSignal) < 3 ? lastSignal : t
             pausedMs = seen ? start.map { Int(at.timeIntervalSince($0) * 1000) } : nil
             start = nil
+            pausedAt = at
         }
         playing = now
         suspect = nil
@@ -87,8 +97,10 @@ struct YTMTimeline: Codable, Equatable {
         acceptedAt = now
         songSince = now
         suspect = nil
+        if timed { playing = true } // a new song in history is playing (a stop guessed just before was its skip)
         start = playing && timed ? lastSignal : nil
         pausedMs = nil
+        guessed = false
         return true
     }
 
@@ -96,7 +108,8 @@ struct YTMTimeline: Codable, Equatable {
     /// or moved on (history then says which, timed from the same signal), so start over from it. With
     /// none, the position is unknown: "other audio" isn't proof it's YouTube Music (2026-11-27: it stayed
     /// on for hours with Apple Music paused, and guessing a restart looped a song nobody played).
-    /// Then, 4 s after an unexplained signal: the song was dragged or restarted, so its position is unknown.
+    /// Then, 4 s after an unexplained signal while playing: a pause iOS's flag missed, a stall or a drag.
+    /// Stop at the signal, keeping the place for the resume, and ask for a tap in case it was a drag.
     mutating func settle(at now: Date) {
         if playing, let s = start, let d = song?.durationMs {
             let end = s.addingTimeInterval(Double(d) / 1000)
@@ -108,14 +121,19 @@ struct YTMTimeline: Codable, Equatable {
         }
         guard let s = suspect, now.timeIntervalSince(s) >= 4 else { return }
         suspect = nil
+        guard playing else { return } // stopped: a signal is a resume (setPlaying) or another app's
+        pausedMs = positionMs(at: s)
         start = nil
-        pausedMs = nil
+        playing = false
+        pausedAt = s
+        guessed = true
     }
 
     /// Car Lyrics jumped the song (a tapped line).
     mutating func seeked(toMs ms: Int, at now: Date) {
         ownSeekAt = now
         suspect = nil
+        if guessed { playing = true; guessed = false } // a line tapped as it's heard: it was a drag, so it plays
         if playing { start = now.addingTimeInterval(-Double(ms) / 1000) } else { pausedMs = ms }
     }
 
@@ -125,6 +143,7 @@ struct YTMTimeline: Codable, Equatable {
         pausedMs = positionMs(at: now)
         start = nil
         playing = false
+        pausedAt = now
     }
 
     /// After a relaunch, nothing seen before it counts as a signal.
@@ -210,10 +229,10 @@ final class YouTubeMusicSource: ObservableObject {
     }
 
     /// Read every tick while YouTube Music may be what's playing. Nil until a song is known.
-    func sampleNow() -> PlaybackState? {
+    func sampleNow(otherSourceAt: Date = .distantPast) -> PlaybackState? {
         guard isSignedIn else { return nil }
         let now = Date()
-        timeline.setPlaying(AVAudioSession.sharedInstance().isOtherAudioPlaying, at: now)
+        timeline.setPlaying(AVAudioSession.sharedInstance().isOtherAudioPlaying, at: now, otherSourceAt: otherSourceAt)
         timeline.settle(at: now)
         let interval: TimeInterval = now < burstUntil ? 1 : 10
         if !polling, timeline.playing || now < burstUntil, now.timeIntervalSince(lastPoll) >= interval { poll() }
@@ -241,6 +260,9 @@ final class YouTubeMusicSource: ObservableObject {
     }
 
     func stopped() { timeline.stopped(at: Date()) }
+
+    /// Apple Music or Spotify is playing, so iOS stopped YouTube Music (at the signal it sent then).
+    func otherPlaying() { timeline.setPlaying(false, at: Date()) }
 
     private func poll() {
         polling = true
