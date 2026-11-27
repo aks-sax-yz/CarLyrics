@@ -519,6 +519,16 @@ final class NowPlayingCoordinator: ObservableObject {
         await updateSync(positionMs: posNow, playback: playback)
     }
 
+    /// YouTube Music is only "other audio" plus its history's newest song, and on 2026-11-27 iOS reported
+    /// other audio for hours with Apple Music paused: last night's YouTube Music song took the lyrics
+    /// each time Apple Music paused or changed song. So it leads only after Apple Music or Spotify was
+    /// last seen (`knownSourceAt`) when its history has a newer song, or a "playing changed" signal came
+    /// that they didn't cause (the same song played again in YouTube Music leaves history as it was).
+    /// 2 s covers a tick between Apple Music's or Spotify's last reading and their own signal.
+    nonisolated static func youTubeMayLead(songSince: Date?, playSignal: Date, knownSourceAt: Date) -> Bool {
+        (songSince ?? .distantPast) > knownSourceAt || playSignal > knownSourceAt.addingTimeInterval(2)
+    }
+
     /// Choose the source to read this tick.
     private func resolvePlayback() async -> PlaybackState? {
         switch sourceMode {
@@ -531,13 +541,12 @@ final class NowPlayingCoordinator: ObservableObject {
         case .auto:
             // Whatever is playing: Apple Music (a cheap local read), Spotify, then YouTube Music, which
             // is only looked at when neither plays (it can't tell apps apart). Paused: the last one.
-            // YouTube Music counts only for a song that reached its history after Apple Music or Spotify
-            // last played: on 2026-11-27 iOS reported other audio for hours with Apple Music paused,
-            // and last night's YouTube Music song took the lyrics each time Apple Music paused or changed song.
             if let am = appleMusic.sampleNow(), am.isPlaying { knownSourcePlayedAt = Date(); return am }
             let sp = spotify.isLoggedIn ? await spotifyPlayback() : nil
             if let sp, sp.isPlaying { knownSourcePlayedAt = Date(); return sp }
-            if let yt = youTube.sampleNow(), (youTube.songSince ?? .distantPast) > knownSourcePlayedAt,
+            if let yt = youTube.sampleNow(),
+               Self.youTubeMayLead(songSince: youTube.songSince, playSignal: youTube.lastPlaySignal,
+                                   knownSourceAt: max(knownSourcePlayedAt, appleMusic.changedAt)),
                yt.isPlaying || track?.source == .youtubeMusic { return yt }
             return sp ?? appleMusic.sampleNow()
         #if targetEnvironment(simulator)

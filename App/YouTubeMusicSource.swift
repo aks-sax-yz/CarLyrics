@@ -147,6 +147,8 @@ final class YouTubeMusicSource: ObservableObject {
     /// False after a drag inside YouTube Music (or a song joined midway): the lyrics ask for a tap.
     @Published private(set) var positionKnown = true
     var songSince: Date? { timeline.songSince }
+    /// The latest "playing changed" signal (any app's play, pause or skip).
+    private(set) var lastPlaySignal = Date.distantPast
 
     private var timeline: YTMTimeline {
         didSet { if timeline != oldValue { save() } }
@@ -201,6 +203,7 @@ final class YouTubeMusicSource: ObservableObject {
     private func signal(playState: Bool) {
         let now = Date()
         timeline.signal(at: now, playState: playState)
+        if playState { lastPlaySignal = now }
         EventLog.log("media signal \(playState ? "playing changed" : "controls changed")")
         burstUntil = now.addingTimeInterval(30) // a new song reaches history within seconds: look every second
         lastPoll = .distantPast

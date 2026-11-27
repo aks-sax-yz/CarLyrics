@@ -85,6 +85,20 @@ final class YouTubeMusicTests: XCTestCase {
         XCTAssertTrue(early.positionKnown)
     }
 
+    /// Auto's gate, against the 2026-11-27 log and the one-song-in-every-app test.
+    func testYouTubeMusicLeadsOnlyAfterSomethingAppleMusicAndSpotifyDidNotCause() {
+        let lead = NowPlayingCoordinator.youTubeMayLead
+        let lastNight = at(-50_000)
+        // Apple Music paused (its own signal 0.5 s after its last reading): last night's song stays out.
+        XCTAssertFalse(lead(lastNight, at(0.5), at(0)))
+        // The same song played again in YouTube Music: history unchanged, but a play signal 8 s later.
+        XCTAssertTrue(lead(lastNight, at(8), at(0)))
+        // A new song in YouTube Music's history, before its signal is even seen.
+        XCTAssertTrue(lead(at(5), .distantPast, at(0)))
+        // Back to Apple Music: its reading moves past both.
+        XCTAssertFalse(lead(at(5), at(8), at(20)))
+    }
+
     func testRelaunchNeverGuesses() {
         var tl = playingA()
         tl.stopped(at: at(60)) // CarPlay disconnect

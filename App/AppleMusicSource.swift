@@ -7,7 +7,7 @@ import CarLyricsCore
 /// Reads now-playing from the system Music app (Apple Music / local library) via
 /// MediaPlayer. This only ever sees the Music app — never Spotify — which is an Apple
 /// platform limitation, not a bug. Requires `NSAppleMusicUsageDescription`.
-/// The coordinator polls `sampleNow()` every tick, so no change notifications are observed.
+/// The coordinator polls `sampleNow()` every tick; change notifications only timestamp `changedAt`.
 @MainActor
 final class AppleMusicSource {
     private let player = MPMusicPlayerController.systemMusicPlayer
@@ -20,7 +20,16 @@ final class AppleMusicSource {
         // ponytail: kept from the observer version — not proven necessary for fresh reads in the
         // background, and dropping it mid-investigation of the widget freeze would add a variable.
         player.beginGeneratingPlaybackNotifications()
+        for name in [Notification.Name.MPMusicPlayerControllerPlaybackStateDidChange, .MPMusicPlayerControllerNowPlayingItemDidChange] {
+            _ = NotificationCenter.default.addObserver(forName: name, object: player, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.changedAt = Date() }
+            }
+        }
     }
+
+    /// When the Music app last changed song or play state: a MediaRemote "playing changed" signal
+    /// near this is Apple Music's own, not another app's (see `NowPlayingCoordinator.youTubeMayLead`).
+    private(set) var changedAt = Date.distantPast
 
     /// Average colour of the now-playing artwork (nil without art), for the album-art background.
     /// ponytail: a plain average can come out muddy; a dominant colour (CIKMeans) is the upgrade.
