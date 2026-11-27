@@ -802,9 +802,16 @@ final class NowPlayingCoordinator: ObservableObject {
             // sung (2026-11-27). Indexed from the same anchor the widget's clock runs from.
             if slide { learnSlideLead() }
             let ahead = Date().addingTimeInterval(slideLead)
-            let windowIdx = slide && !lineDates.isEmpty ? lineDates.lastIndex { $0 <= ahead } : idx
-            state.lines = Self.lyricWindow(lyrics, index: windowIdx, songStart: start, userOffsetMs: engine.userOffsetMs,
-                                           words: words, slide: slide)
+            if slide, let parts = slideParts(lyrics, start: start, words: words) {
+                // Each part of a long line is its own push and slides in like a line: the widget's timed
+                // cut between parts didn't draw during a slide (both parts showed at once, 2026-11-27).
+                let k = parts.lastIndex { $0.at <= ahead }
+                state.lines = k.map { Array(parts[$0..<min($0 + 3, parts.count)]) } ?? [.init(text: "", at: start)] + parts.prefix(2)
+            } else {
+                let windowIdx = slide && !lineDates.isEmpty ? lineDates.lastIndex { $0 <= ahead } : idx
+                state.lines = Self.lyricWindow(lyrics, index: windowIdx, songStart: start, userOffsetMs: engine.userOffsetMs,
+                                               words: words, slide: slide)
+            }
             state.slide = slide ? true : nil
             state.lite = wordsOff ? true : nil
             // ActivityKit drops content over 4KB; long romanized lines can get there.
@@ -824,21 +831,48 @@ final class NowPlayingCoordinator: ObservableObject {
     private var slides: Bool { !isCarPlayConnected && (lineTransition == .instant || lineTransition == .karaoke) }
 
     /// How early a line's push goes out: this iPhone's delay from push to the widget drawing it (median of
-    /// the last 9, from `RenderStamp`) plus the slide, so the line is in place as it starts. Learnt per
-    /// phone and kept across launches; 0.6s until the first measurement.
-    private var slideLead = UserDefaults.standard.object(forKey: "slide.lead") as? Double ?? 0.6
+    /// the last 9, from `RenderStamp`) plus half the slide. Learnt per phone and kept across launches;
+    /// 0.4s until the first measurement.
+    private var slideLead = UserDefaults.standard.object(forKey: "slide.lead") as? Double ?? 0.4
     /// Each slide's first line time → when its push went out, until the widget reports drawing it.
     private var slideSent: [Date: Date] = [:]
     private var drawDelays: [Double] = []
     /// Off while the display is dark: iOS draws late then, or not at all.
     static var screenLit = true
 
+    /// The middle of the slide lands on the line's start (it ended there before, and looked early on lines
+    /// sung right up to the next one, 2026-11-27).
     nonisolated static func slideLead(fromDrawDelays d: [Double]) -> Double {
-        min(max(d.sorted()[d.count / 2] + LyricsActivityAttributes.slideSeconds, LyricsActivityAttributes.slideSeconds), 2)
+        min(max(d.sorted()[d.count / 2] + LyricsActivityAttributes.slideSeconds / 2, 0.2), 2)
+    }
+
+    /// The lock screen's lyric width, as the widget last reported it (`RenderStamp`).
+    private var slideWidth = UserDefaults.standard.object(forKey: "slide.width") as? Double
+    private var slidePartsCache: (key: String, parts: [LyricsActivityAttributes.TimedLine])?
+
+    /// The whole song cut to the lock screen's width exactly as the widget would (LyricFit), cached per
+    /// song clock. Nil until the widget has reported its width: it then cuts lines itself.
+    /// ponytail: keyed by line count and last line time; a lyrics swap matching both reuses old parts.
+    private func slideParts(_ lyrics: TimedLyrics, start: Date, words: Bool) -> [LyricsActivityAttributes.TimedLine]? {
+        guard let width = slideWidth else { return nil }
+        let rows = lineTransition == .karaoke ? 1 : 2
+        let key = "\(lyrics.lines.count)|\(lyrics.lines.last?.timeMs ?? 0)|\(lyrics.offsetMs)|\(engine.userOffsetMs)|\(start.timeIntervalSinceReferenceDate)|\(width)|\(words)|\(rows)"
+        if let cache = slidePartsCache, cache.key == key { return cache.parts }
+        let all = Self.lyricWindow(lyrics, index: 0, songStart: start, userOffsetMs: engine.userOffsetMs, words: words,
+                                   slide: true, count: lyrics.lines.count)
+        let parts = LyricFit.split(all, width: width, font: LyricFit.font(20), rows: rows)
+        slidePartsCache = (key, parts)
+        return parts
     }
 
     private func learnSlideLead() {
-        guard let stamp = RenderStamp.read(), let sent = slideSent.removeValue(forKey: stamp.line) else { return }
+        guard let stamp = RenderStamp.read() else { return }
+        if stamp.width >= 100, stamp.width != slideWidth { // a phone's lock screen lyrics are ~300pt wide
+            EventLog.log("lock screen lyric width \(Int(stamp.width))pt")
+            slideWidth = stamp.width
+            UserDefaults.standard.set(stamp.width, forKey: "slide.width")
+        }
+        guard let sent = slideSent.removeValue(forKey: stamp.line) else { return }
         let delay = stamp.drawn.timeIntervalSince(sent)
         guard Self.screenLit, delay > 0, delay < 3 else { return }
         drawDelays = Array((drawDelays + [delay]).suffix(9))
@@ -859,9 +893,10 @@ final class NowPlayingCoordinator: ObservableObject {
 
     /// The loop's pause: 1s, or until the lock screen's next line push is due.
     private var nextTickDelay: TimeInterval {
-        guard slides else { return 1 }
+        guard slides, !lineDates.isEmpty else { return 1 }
         let ahead = Date().addingTimeInterval(slideLead)
-        guard let next = lineDates.first(where: { $0 > ahead }) else { return 1 }
+        let dates = slidePartsCache?.parts.map(\.at) ?? lineDates
+        guard let next = dates.first(where: { $0 > ahead }) else { return 1 }
         return min(1, max(0.05, next.timeIntervalSince(ahead)))
     }
 
@@ -926,11 +961,11 @@ final class NowPlayingCoordinator: ObservableObject {
     /// `words`: Karaoke's word timings ride along (`TimedLine.w`) for lines that have them.
     /// `slide`: the phone's per-line window instead: the current line and the two after it.
     nonisolated static func lyricWindow(_ lyrics: TimedLyrics, index: Int?, songStart: Date, userOffsetMs: Int,
-                                        words: Bool = false, slide: Bool = false)
+                                        words: Bool = false, slide: Bool = false, count: Int? = nil)
         -> [LyricsActivityAttributes.TimedLine] {
         let lines = lyrics.lines
         let from = slide ? index ?? 0 : (index ?? 0) / 4 * 4
-        let count = slide ? (index == nil ? 2 : 3) : 12
+        let count = count ?? (slide ? (index == nil ? 2 : 3) : 12)
         let shiftMs = Double(userOffsetMs + lyrics.offsetMs)
         let at = { (ms: Int) in songStart.addingTimeInterval((Double(ms) - shiftMs) / 1000) }
         let intro = slide ? index == nil : from == 0
