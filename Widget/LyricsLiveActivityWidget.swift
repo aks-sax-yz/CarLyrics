@@ -17,21 +17,7 @@ struct LyricsLiveActivityWidget: Widget {
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.center) {
-                    VStack(spacing: 4) {
-                        // No karaoke here: it's small, and every sweep costs the extension CPU.
-                        ClockedText(lines: context.state.lines ?? [], fallback: context.state.currentLine,
-                                    style: context.state.transition == .karaoke ? .instant : context.state.transition ?? .instant)
-                            .font(.headline)
-                            .multilineTextAlignment(.center)
-                            .lineLimit(2)
-                            .minimumScaleFactor(0.6)
-                        NextLine(lines: context.state.lines ?? [], fallback: context.state.nextLine,
-                                 style: context.state.transition ?? .instant)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                            .minimumScaleFactor(0.7)
-                    }
+                    IslandExpandedView(state: context.state)
                 }
             } compactLeading: {
                 Image(systemName: "music.note")
@@ -44,6 +30,48 @@ struct LyricsLiveActivityWidget: Widget {
         // iOS 26: `.small` is the size class CarPlay (and the Watch Smart Stack) render.
         // Without this, CarPlay falls back to the Dynamic Island compact views (just an icon).
         .supplementalActivityFamilies([.small])
+    }
+}
+
+/// The Dynamic Island, expanded (a long press while the phone is unlocked). No karaoke here: it's small,
+/// and every sweep costs the extension CPU.
+struct IslandExpandedView: View {
+    let state: LyricsActivityAttributes.ContentState
+
+    var body: some View {
+        let lines = state.lines ?? []
+        if state.slide == true, let current = lines.first {
+            // Away from CarPlay the app pushes each line (each part of a long one): they slide up as on the
+            // lock screen. Plain text, no timers: the timed reveal cut the first letter off here ("'sn't",
+            // 2026-11-28), and the lock screen's parts fit two rows of this smaller font.
+            VStack(alignment: .leading, spacing: 4) {
+                Text(current.text.isEmpty ? "♪ ♪ ♪" : current.text)
+                    .font(.headline)
+                    .lineLimit(2)
+                Text(lines.count > 1 ? lines[1].text : "")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .id(current.at)
+            .transition(.push(from: .bottom))
+            .animation(.smooth(duration: LyricsActivityAttributes.slideSeconds), value: current.at)
+        } else {
+            VStack(spacing: 4) {
+                ClockedText(lines: lines, fallback: state.currentLine,
+                            style: state.transition == .karaoke ? .instant : state.transition ?? .instant)
+                    .font(.headline)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.6)
+                NextLine(lines: lines, fallback: state.nextLine, style: state.transition ?? .instant)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.7)
+            }
+        }
     }
 }
 
