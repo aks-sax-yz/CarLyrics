@@ -44,7 +44,8 @@ struct IslandExpandedView: View {
             // Away from CarPlay the app pushes each line (each part of a long one): they slide up as on the
             // lock screen. Plain text, no timers: the timed reveal cut the first letter off here ("'sn't",
             // 2026-11-28), and the lock screen's parts fit two rows of this smaller font.
-            VStack(alignment: .leading, spacing: 4) {
+            // Centred: the island's rounded sides cut a left-aligned next line (2026-11-28).
+            VStack(spacing: 4) {
                 Text(current.text.isEmpty ? "♪ ♪ ♪" : current.text)
                     .font(.headline)
                     .lineLimit(2)
@@ -53,7 +54,8 @@ struct IslandExpandedView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity)
             .id(current.at)
             .transition(.push(from: .bottom))
             .animation(.smooth(duration: LyricsActivityAttributes.slideSeconds), value: current.at)
