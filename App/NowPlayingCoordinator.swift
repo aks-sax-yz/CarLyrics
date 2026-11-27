@@ -468,7 +468,11 @@ final class NowPlayingCoordinator: ObservableObject {
 
     // MARK: Tick loop
 
+    /// Ticks since the last heartbeat, for the log: ~30 plus a few per line; far more means the loop runs away.
+    private var ticksSinceHeartbeat = 0
+
     private func tick() async {
+        ticksSinceHeartbeat += 1
         let now = Date()
         if let last = lastTickWallClock {
             let gap = now.timeIntervalSince(last)
@@ -927,7 +931,9 @@ final class NowPlayingCoordinator: ObservableObject {
         let ahead = Date().addingTimeInterval(slideLead)
         let dates = slidePartsCache?.parts.map(\.at) ?? lineDates
         let toLine = dates.first(where: { $0 > ahead })?.timeIntervalSince(ahead) ?? 1
-        let toProbe = probesLeft > 0 ? nextProbeAt.timeIntervalSinceNow : 1
+        // A probe more than 1s overdue isn't being taken (no song clock, e.g. a song with no length):
+        // don't wake 20 times a second for it; the next slide tick takes it.
+        let toProbe = probesLeft > 0 && nextProbeAt.timeIntervalSinceNow > -1 ? nextProbeAt.timeIntervalSinceNow : 1
         return min(1, max(0.05, min(toLine, toProbe)))
     }
 
@@ -1148,6 +1154,8 @@ final class NowPlayingCoordinator: ObservableObject {
     private func heartbeatIfDue(_ now: Date) {
         guard now.timeIntervalSince(lastHeartbeat) >= Self.heartbeatInterval else { return }
         lastHeartbeat = now
+        let ticks = ticksSinceHeartbeat
+        ticksSinceHeartbeat = 0
         let line = currentLineIndex.map { "\($0 + 1)/\(lyrics?.lines.count ?? 0)" } ?? "-"
         let loc = lastLocationUpdate.map { "\(Int(now.timeIntervalSince($0)))s" } ?? "never"
         // Audio output delay iOS reports for the current route (CarPlay / Bluetooth / speaker).
@@ -1157,7 +1165,7 @@ final class NowPlayingCoordinator: ObservableObject {
         // Freeze triage (2026-11-16 drive: stuck 15 min on a song Apple Music reported as paused while
         // "other audio" played): what Apple Music claims vs whether anything is audible at all.
         let am = appleMusic.sampleNow().map { "\($0.isPlaying ? "playing" : "paused")@\($0.positionMs / 1000)s" } ?? "none"
-        EventLog.log("hb \(Self.appState) mem=\(os_proc_available_memory() / 1_048_576)MBfree thermal=\(ProcessInfo.processInfo.thermalState.rawValue) lowpower=\(ProcessInfo.processInfo.isLowPowerModeEnabled) mode=\(sourceMode.rawValue) song=\"\(track?.title ?? "-")\" line=\(line) act=[\(liveActivity.healthSummary)] pushes=\(liveActivity.updateAttempts) loc=\(loc) auth=\(keepAlive.authorizationLabel) carplay=\(isCarPlayConnected) out=\(out) sync=\(userOffsetMs)ms am=\(am) other=\(session.isOtherAudioPlaying)")
+        EventLog.log("hb \(Self.appState) mem=\(os_proc_available_memory() / 1_048_576)MBfree thermal=\(ProcessInfo.processInfo.thermalState.rawValue) lowpower=\(ProcessInfo.processInfo.isLowPowerModeEnabled) mode=\(sourceMode.rawValue) song=\"\(track?.title ?? "-")\" line=\(line) act=[\(liveActivity.healthSummary)] pushes=\(liveActivity.updateAttempts) loc=\(loc) auth=\(keepAlive.authorizationLabel) carplay=\(isCarPlayConnected) out=\(out) sync=\(userOffsetMs)ms am=\(am) other=\(session.isOtherAudioPlaying) ticks=\(ticks)")
     }
 
     private func recordTickGap(_ gap: TimeInterval, at timestamp: Date) {
