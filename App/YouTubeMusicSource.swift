@@ -226,6 +226,7 @@ final class YouTubeMusicSource: ObservableObject {
         EventLog.log("media signal \(playState ? "playing changed" : "controls changed")")
         burstUntil = now.addingTimeInterval(30) // a new song reaches history within seconds: look every second
         lastPoll = .distantPast
+        if isSignedIn { MyActivityProbe.shared.kick() } // diagnostic, not for release
     }
 
     /// Read every tick while YouTube Music may be what's playing. Nil until a song is known.
