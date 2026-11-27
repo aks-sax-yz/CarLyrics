@@ -108,7 +108,9 @@ private struct LyricsList: View {
     @State private var holdAutoScrollUntil = Date.distantPast
 
     var body: some View {
-        TimelineView(.explicit(coordinator.lineDates)) { context in
+        // One more redraw a second after the last line: the schedule's last date didn't redraw, so the
+        // song's last line never lit up (Taste, 2026-11-28; reproduced in the simulator).
+        TimelineView(.explicit(coordinator.lineDates + (coordinator.lineDates.last.map { [$0.addingTimeInterval(1)] } ?? []))) { context in
             let current = currentLine(at: context.date)
             ScrollViewReader { proxy in
                 ScrollView {
