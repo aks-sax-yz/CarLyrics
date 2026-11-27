@@ -1,0 +1,41 @@
+import Foundation
+
+/// How far a service's own copy of a song sits from Apple's, read off the two sets of lyrics: Apple's are
+/// word-timed to Apple's master, the service's line-timed to its own copy (Spotify: Musixmatch; YouTube
+/// Music: LyricFind). Apple's lyrics shifted by this play in time with the service (Akshat's plan,
+/// 2026-11-28: Apple's word timing, the service's clock).
+public enum LyricsAlign {
+    /// The median of (service − Apple) over lines with the same words, in ms; nil with under 5 such lines
+    /// or a spread over 0.8s (they don't agree). Within ±0.7s it's 0: line-timed sources mark a line a
+    /// little before its first syllable (LyricFind ran 0.43s ahead of Apple on Janice STFU, the same copy).
+    /// ponytail: a fixed dead zone; learn each source's own lead if real copies turn out closer than 0.7s.
+    public static func offsetMs(apple: TimedLyrics, own: TimedLyrics) -> Int? {
+        guard apple.isSynced, own.isSynced else { return nil }
+        var diffs: [Int] = []
+        var next = 0
+        for line in apple.lines {
+            let words = Self.words(line.text)
+            guard words.count >= 3 else { continue } // "Ooh", "Yeah": too common to pair safely
+            for k in next..<min(next + 6, own.lines.count) where similar(words, Self.words(own.lines[k].text)) {
+                diffs.append(own.lines[k].timeMs - line.timeMs)
+                next = k + 1
+                break
+            }
+        }
+        guard diffs.count >= 5 else { return nil }
+        diffs.sort()
+        let median = diffs[diffs.count / 2]
+        guard diffs[diffs.count * 9 / 10] - diffs[diffs.count / 10] <= 800 else { return nil }
+        return abs(median) < 700 ? 0 : median
+    }
+
+    private static func words(_ text: String) -> [String] {
+        text.lowercased().split { !$0.isLetter && !$0.isNumber && $0 != "'" }.map { $0.replacingOccurrences(of: "'", with: "") }
+    }
+
+    /// Mostly the same words (Jaccard ≥ 0.8): sources differ in a comma, a "(yeah)" or a spelling.
+    private static func similar(_ a: [String], _ b: [String]) -> Bool {
+        let x = Set(a), y = Set(b)
+        return !y.isEmpty && Double(x.intersection(y).count) / Double(x.union(y).count) >= 0.8
+    }
+}

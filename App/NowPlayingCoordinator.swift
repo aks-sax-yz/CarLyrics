@@ -630,8 +630,10 @@ final class NowPlayingCoordinator: ObservableObject {
     ///   and only at the same length ("spotify-isrc").
     /// - Spotify songs: Apple's word-timed lyrics of the same recording, by ISRC or else by title +
     ///   artist, only at the same length ("apple-twin"), then Spotify's own, line-timed ("spotify").
-    /// - YouTube Music songs: Apple's ("apple-twin"), then Spotify's ("spotify-search"), both by title +
-    ///   artist within a second, so Spotify's lyrics cover them without an Apple Music subscription too.
+    /// - YouTube Music songs: Apple's ("apple-twin", by title + artist within a second), then YouTube
+    ///   Music's own, line-timed ("youtube").
+    /// Apple's lyrics for a Spotify or YouTube Music song are shifted to that service's copy, measured
+    /// against the service's own lyrics (`LyricsAlign`; Akshat's plan, 2026-11-28).
     /// None when the cache already holds a service's lyrics; a service that had none is skipped.
     private func services(for track: NowPlayingTrack, cached: TimedLyrics?) -> [String] {
         var names: [String] = []
@@ -645,15 +647,17 @@ final class NowPlayingCoordinator: ObservableObject {
             if appleAccount.enabled { names.append("apple-twin") }
             if spotifyLyrics.isConnected, track.catalogID?.isEmpty == false { names.append("spotify") }
         case .youtubeMusic:
-            // Both by title + artist, within a second (YouTube gives whole seconds).
+            // Apple's by title + artist, within a second (YouTube gives whole seconds).
             if appleAccount.enabled { names.append("apple-twin") }
-            if spotifyLyrics.isConnected { names.append("spotify-search") }
+            if track.catalogID?.isEmpty == false { names.append("youtube") }
         }
         guard let source = cached?.source else { return names }
         // Build 12 cached Apple's lyrics without the lyricOffset fix (no "leadingSilence=" note): once more.
         if source.hasPrefix("apple"), !source.contains("leadingSilence=") { return names.filter { $0.hasPrefix("apple") } }
         // A Spotify song kept with Spotify's line-timed lyrics: try once for Apple's word timing.
         if source.hasPrefix("spotify"), names.contains("apple-twin"), !source.contains("apple-twin=none") { return ["apple-twin"] }
+        // Apple's lyrics for a Spotify or YouTube Music song from before the alignment: once more, to align.
+        if source.contains("twin("), !source.contains("aligned="), names.contains("apple-twin") { return ["apple-twin"] }
         if source.hasPrefix("apple") || source.hasPrefix("spotify") { return [] }
         return names.filter { !source.contains(" \($0)=none") }
     }
@@ -661,17 +665,24 @@ final class NowPlayingCoordinator: ObservableObject {
     private func fetchLyrics(for track: NowPlayingTrack, token: UUID, cached: TimedLyrics?) async {
         var missed: [String] = [] // services that said they have none: remembered, so not asked again
         let marks = { missed.map { " \($0)=none" }.joined() }
+        var own: TimedLyrics? // the song's service's own lyrics, once fetched for the alignment
         for name in services(for: track, cached: cached) {
             do {
                 var fetched: TimedLyrics
                 switch name {
                 case "apple": fetched = try await appleAccount.lyrics(songID: track.catalogID ?? "")
-                case "apple-twin": fetched = try await appleAccount.lyrics(twinOf: track)
+                case "apple-twin":
+                    fetched = try await appleAccount.lyrics(twinOf: track)
+                    // Shift Apple's word timing onto the service's copy, measured against its own lyrics.
+                    own = try? await ownLyrics(for: track)
+                    let shift = own.flatMap { LyricsAlign.offsetMs(apple: fetched, own: $0) }
+                    fetched.offsetMs -= shift ?? 0 // offsetMs > 0 shows lyrics sooner
+                    fetched.source = (fetched.source ?? name) + " aligned=\(shift.map { "\($0)ms" } ?? "none")"
+                case "youtube":
+                    if let own { fetched = own } else { fetched = try await ownLyrics(for: track) }
                 case "spotify-isrc":
                     guard let isrc = await appleAccount.isrc(songID: track.catalogID ?? "") else { throw SpotifyLyrics.Failure.notFound }
                     fetched = try await spotifyLyrics.lyrics(isrc: isrc, durationMs: track.durationMs)
-                case "spotify-search":
-                    fetched = try await spotifyLyrics.lyrics(title: track.title, artist: track.artist, durationMs: track.durationMs)
                 default: fetched = try await spotifyLyrics.lyrics(trackID: track.catalogID ?? "")
                 }
                 guard lyricsFetchToken == token else { return }
@@ -680,6 +691,7 @@ final class NowPlayingCoordinator: ObservableObject {
                 return
             } catch {
                 let none = (error as? AppleMusicLyrics.Failure) == .notFound || (error as? SpotifyLyrics.Failure) == .notFound
+                    || (error as? YouTubeMusicSource.LyricsError) == .notFound
                 EventLog.log("lyrics \"\(track.title)\" \(name) \(none ? "has none" : "failed: \(error)")")
                 guard lyricsFetchToken == token else { return }
                 if none { missed.append(name) }
@@ -708,6 +720,18 @@ final class NowPlayingCoordinator: ObservableObject {
             lyrics = nil
             status = "Lyrics fetch failed: \((error as NSError).localizedDescription), retrying"
             lyricsRetryAt = Date().addingTimeInterval(Self.lyricsRetryDelay)
+        }
+    }
+
+    /// The song's service's own timed lyrics: Spotify's (Musixmatch) or YouTube Music's (LyricFind).
+    private func ownLyrics(for track: NowPlayingTrack) async throws -> TimedLyrics {
+        guard let id = track.catalogID, !id.isEmpty else { throw AppleMusicLyrics.Failure.notFound }
+        switch track.source {
+        case .spotify:
+            guard spotifyLyrics.isConnected else { throw SpotifyLyrics.Failure.notFound }
+            return try await spotifyLyrics.lyrics(trackID: id)
+        case .youtubeMusic: return try await YouTubeMusicSource.timedLyrics(videoID: id)
+        case .appleMusic: throw AppleMusicLyrics.Failure.notFound
         }
     }
 

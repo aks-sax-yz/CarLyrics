@@ -107,6 +107,22 @@ final class YouTubeMusicTests: XCTestCase {
         XCTAssertEqual(lead([2.9, 2.8, 2.7]), 2, accuracy: 0.001)
     }
 
+    func testTimedLyricsParsing() throws {
+        let row = { (t: String, at: String, end: String) -> [String: Any] in
+            ["lyricLine": t, "cueRange": ["startTimeMilliseconds": at, "endTimeMilliseconds": end, "metadata": ["id": "0"]]]
+        }
+        let json: [String: Any] = ["contents": ["elementRenderer": ["newElement": ["type": ["componentType": ["model": [
+            "timedLyricsModel": ["lyricsData": ["timedLyricsData": [
+                row("Emiliana, it's been so long since you texted me", "10", "3140"), row("♪", "3140", "3150"),
+                row("I finally took a break", "3150", "6990"), row("You say what my work means", "6990", "10810")]]]]]]]]]]
+        let lyrics = try XCTUnwrap(YouTubeMusicSource.timedLyrics(fromBrowse: json))
+        XCTAssertEqual(lyrics.lines.map(\.timeMs), [10, 3150, 6990])
+        XCTAssertEqual(lyrics.lines.first?.endMs, 3140)
+        XCTAssertTrue(lyrics.isSynced)
+        XCTAssertEqual(lyrics.source, "youtube")
+        XCTAssertNil(YouTubeMusicSource.timedLyrics(fromBrowse: ["contents": ["plain": "lyrics"]]))
+    }
+
     func testRelaunchNeverGuesses() {
         var tl = playingA()
         tl.stopped(at: at(60)) // CarPlay disconnect

@@ -307,6 +307,73 @@ final class YouTubeMusicSource: ObservableObject {
 
     /// The first list item: title (column 1), linked artists (column 2), album (column 3), length,
     /// video ID and the largest thumbnail.
+    // MARK: Lyrics
+
+    enum LyricsError: Error, Equatable { case notFound, http(Int) }
+
+    /// YouTube Music's own lyrics for a video, line-timed (LyricFind) and timed to YouTube's copy, the way
+    /// its mobile app asks: the web client gets plain text only. No login needed (tried 2026-11-28). The
+    /// lyrics tab's id comes from `next`, then `browse` returns them. Plain-only lyrics count as none.
+    nonisolated static func timedLyrics(videoID: String) async throws -> TimedLyrics {
+        func post(_ path: String, _ body: [String: Any]) async throws -> Any {
+            var r = URLRequest(url: URL(string: "https://music.youtube.com/youtubei/v1/\(path)?prettyPrint=false")!, timeoutInterval: 10)
+            r.httpMethod = "POST"
+            r.httpShouldHandleCookies = false
+            r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            r.httpBody = try JSONSerialization.data(withJSONObject: body)
+            let (data, response) = try await URLSession.shared.data(for: r)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard status == 200 else { throw LyricsError.http(status) }
+            return try JSONSerialization.jsonObject(with: data)
+        }
+        let f = DateFormatter()
+        f.dateFormat = "yyyyMMdd"
+        f.timeZone = .gmt
+        let web = ["clientName": "WEB_REMIX", "clientVersion": "1.\(f.string(from: Date().addingTimeInterval(-86_400))).01.00", "hl": "en"]
+        let next = try await post("next", ["videoId": videoID, "context": ["client": web]])
+        guard let tab = firstString(in: next, key: "browseId", prefix: "MPLY") else { throw LyricsError.notFound }
+        let app: [String: Any] = ["clientName": "ANDROID_MUSIC", "clientVersion": "7.27.52", "androidSdkVersion": 34, "hl": "en"]
+        guard let lyrics = timedLyrics(fromBrowse: try await post("browse", ["browseId": tab, "context": ["client": app]])) else {
+            throw LyricsError.notFound
+        }
+        return lyrics
+    }
+
+    /// `timedLyricsData`: [{lyricLine, cueRange: {startTimeMilliseconds, endTimeMilliseconds}}], ms as strings.
+    nonisolated static func timedLyrics(fromBrowse json: Any) -> TimedLyrics? {
+        guard let rows = firstValue(in: json, key: "timedLyricsData") as? [[String: Any]] else { return nil }
+        let lines: [LyricsLine] = rows.compactMap { row in
+            guard let text = (row["lyricLine"] as? String)?.trimmingCharacters(in: .whitespaces), !text.isEmpty, text != "♪",
+                  let cue = row["cueRange"] as? [String: Any],
+                  let start = Int("\(cue["startTimeMilliseconds"] ?? "")") else { return nil }
+            return LyricsLine(timeMs: start, text: text, endMs: Int("\(cue["endTimeMilliseconds"] ?? "")"))
+        }
+        guard lines.count >= 3 else { return nil }
+        var lyrics = TimedLyrics(lines: lines, isSynced: true)
+        lyrics.source = "youtube"
+        return lyrics
+    }
+
+    private nonisolated static func firstValue(in json: Any, key: String) -> Any? {
+        if let d = json as? [String: Any] {
+            if let v = d[key] { return v }
+            for v in d.values { if let found = firstValue(in: v, key: key) { return found } }
+        } else if let a = json as? [Any] {
+            for v in a { if let found = firstValue(in: v, key: key) { return found } }
+        }
+        return nil
+    }
+
+    private nonisolated static func firstString(in json: Any, key: String, prefix: String) -> String? {
+        if let d = json as? [String: Any] {
+            if let v = d[key] as? String, v.hasPrefix(prefix) { return v }
+            for v in d.values { if let found = firstString(in: v, key: key, prefix: prefix) { return found } }
+        } else if let a = json as? [Any] {
+            for v in a { if let found = firstString(in: v, key: key, prefix: prefix) { return found } }
+        }
+        return nil
+    }
+
     nonisolated static func song(fromHistory json: Any) -> YTMTimeline.Song? {
         guard let item = first("musicResponsiveListItemRenderer", in: json) else { return nil }
         let columns: [[[String: Any]]] = (item["flexColumns"] as? [[String: Any]] ?? []).map { column in
