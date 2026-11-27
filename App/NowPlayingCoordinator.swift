@@ -288,7 +288,7 @@ final class NowPlayingCoordinator: ObservableObject {
         loopTask = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.tick()
-                try? await Task.sleep(for: .seconds(1))
+                try? await Task.sleep(for: .seconds(self?.nextTickDelay ?? 1))
             }
         }
     }
@@ -795,10 +795,13 @@ final class NowPlayingCoordinator: ObservableObject {
             state.currentLine = ""
             state.nextLine = nil
             let words = lineTransition == .karaoke && !wordsOff
-            // Away from CarPlay the lock screen slides lines up, from a push per line. In the car iOS
-            // delays those pushes 10–30s (2026-11-14 drive), so CarPlay keeps the clocked window.
-            let slide = !isCarPlayConnected && (lineTransition == .instant || lineTransition == .karaoke)
-            state.lines = Self.lyricWindow(lyrics, index: idx, songStart: start, userOffsetMs: engine.userOffsetMs,
+            let slide = slides
+            // The slide plays when iOS draws the push, so each line goes out `slideLead` early, timed
+            // by the loop (`nextTickDelay`), not on the next 1s tick: it scrolled with the line half
+            // sung (2026-11-27). Indexed from the same anchor the widget's clock runs from.
+            let ahead = Date().addingTimeInterval(Self.slideLead)
+            let windowIdx = slide && !lineDates.isEmpty ? lineDates.lastIndex { $0 <= ahead } : idx
+            state.lines = Self.lyricWindow(lyrics, index: windowIdx, songStart: start, userOffsetMs: engine.userOffsetMs,
                                            words: words, slide: slide)
             state.slide = slide ? true : nil
             state.lite = wordsOff ? true : nil
@@ -811,6 +814,22 @@ final class NowPlayingCoordinator: ObservableObject {
         await liveActivity.ensureActivity(songId: playback.track.identityKey, initial: state)
         if state.lines?.contains(where: { $0.w != nil }) == true { lastWordPush = Date() }
         await liveActivity.update(state)
+    }
+
+    /// Away from CarPlay the lock screen slides lines up, from a push per line. In the car iOS
+    /// delays those pushes 10–30s (2026-11-14 drive), so CarPlay keeps the clocked window.
+    private var slides: Bool { !isCarPlayConnected && (lineTransition == .instant || lineTransition == .karaoke) }
+
+    /// How early a line's push goes out: iOS's delivery plus about half the 0.45s slide, so the line
+    /// is in place as it starts. ponytail: a guess from "half a line late"; tune from the next test.
+    static let slideLead: TimeInterval = 0.5
+
+    /// The loop's pause: 1s, or until the lock screen's next line push is due.
+    private var nextTickDelay: TimeInterval {
+        guard slides else { return 1 }
+        let ahead = Date().addingTimeInterval(Self.slideLead)
+        guard let next = lineDates.first(where: { $0 > ahead }) else { return 1 }
+        return min(1, max(0.05, next.timeIntervalSince(ahead)))
     }
 
     /// Safety net for the heavy extras: if iOS ends the Live Activity within a minute of an update

@@ -365,13 +365,22 @@ struct ClockedText: View {
                         // Held words glow while sung (Apple Music's swell can't be drawn here: only
                         // timers animate). The glow follows the sweep in, and wipes off when the word ends.
                         // Drawn with 2× its radius of room all round, so the mask's edges fall where the
-                        // glow has already faded (a tight mask showed as a box).
+                        // glow has already faded (a tight mask showed as a box). Only the word itself
+                        // casts it: the whole row's glow, cut to that room, still showed a box with the
+                        // neighbours' glow and letters in it (2026-11-27).
                         if glow {
                             let g = size * 0.22
                             ForEach(held.indices, id: \.self) { h in
                                 let w = held[h]
                                 let span = WordSweep.Segment(x0: w.x0, x1: w.x1 + 4 * g, t0: w.t0, t1: w.t1)
-                                row.shadow(color: .white.opacity(0.85), radius: g)
+                                row.mask {
+                                    HStack(spacing: 0) {
+                                        Color.clear.frame(width: max(w.x0 - 1, 0))
+                                        Color.black.frame(width: max(w.x1 - w.x0 + 2, 1))
+                                        Color.clear
+                                    }
+                                }
+                                .shadow(color: .white.opacity(0.85), radius: g)
                                     .padding(2 * g)
                                     // Timer masks have hard edges; blurred, the glow fades in and out softly.
                                     .mask { WordMask(at: lines[i].at, segments: [span]).blur(radius: g) }
