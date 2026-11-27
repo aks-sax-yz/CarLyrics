@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import CarLyricsCore
 
 /// The lyrics screen, styled after Apple Music's: blurred artwork behind big bold lines, the
@@ -129,6 +130,9 @@ private struct LyricsList: View {
                 .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.08),
                                              .init(color: .black, location: 0.88), .init(color: .clear, location: 1)],
                                      startPoint: .top, endPoint: .bottom))
+                // The screen stays on while the lyrics are open (Akshat, 2026-11-28); off again when they close.
+                .onAppear { UIApplication.shared.isIdleTimerDisabled = true }
+                .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
                 .onChange(of: current, initial: true) { _, index in
                     guard let index, Date() > holdAutoScrollUntil else { return }
                     withAnimation(.spring(response: 0.45, dampingFraction: 0.88)) {
