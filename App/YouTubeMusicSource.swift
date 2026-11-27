@@ -33,7 +33,10 @@ struct YTMTimeline: Codable, Equatable {
     /// The latest playback signal; `.distantPast` until one arrives after launch.
     private(set) var lastSignal = Date.distantPast
     /// When `song` became the song.
-    private var acceptedAt = Date.distantPast
+    private(set) var acceptedAt = Date.distantPast
+    /// The song's clock comes from the signal at its start (not a tap, a pause or a guess), so a tap soon
+    /// after says how far that signal was off (`YouTubeMusicSource.learnStartLag`).
+    private(set) var signalTimed = false
     /// The same moment, kept across relaunches (`acceptedAt` isn't): Auto only lets YouTube Music in
     /// for a song newer than Apple Music's or Spotify's last play.
     private(set) var songSince: Date?
@@ -76,8 +79,9 @@ struct YTMTimeline: Codable, Equatable {
         suspect = nil
     }
 
-    /// The newest history entry. True when it became the song.
-    mutating func history(_ top: Song, at now: Date) -> Bool {
+    /// The newest history entry. True when it became the song. `lagMs`: how long the music had already
+    /// been playing when the signal came (learnt from taps).
+    mutating func history(_ top: Song, at now: Date, lagMs: Int = 0) -> Bool {
         defer { fresh = false }
         guard top.id != song?.id else { return false }
         if !fresh, recent.contains(top.id), lastSignal <= acceptedAt { return false } // a flip back
@@ -87,7 +91,8 @@ struct YTMTimeline: Codable, Equatable {
         acceptedAt = now
         songSince = now
         suspect = nil
-        start = playing && timed ? lastSignal : nil
+        start = playing && timed ? lastSignal.addingTimeInterval(-Double(lagMs) / 1000) : nil
+        signalTimed = start != nil
         pausedMs = nil
         return true
     }
@@ -115,6 +120,7 @@ struct YTMTimeline: Codable, Equatable {
     /// Car Lyrics jumped the song (a tapped line).
     mutating func seeked(toMs ms: Int, at now: Date) {
         ownSeekAt = now
+        signalTimed = false
         suspect = nil
         if playing { start = now.addingTimeInterval(-Double(ms) / 1000) } else { pausedMs = ms }
     }
@@ -235,12 +241,35 @@ final class YouTubeMusicSource: ObservableObject {
             return
         }
         let sent = unsafeBitCast(fn, to: Send.self)(24, [key: Double(max(0, ms)) / 1000] as CFDictionary)
+        learnStartLag(tappedMs: ms, at: Date())
         timeline.seeked(toMs: ms, at: Date())
         positionKnown = timeline.positionKnown
         EventLog.log("youtube music seek to \(ms / 1000)s sent=\(sent)")
     }
 
     func stopped() { timeline.stopped(at: Date()) }
+
+    /// After a skip YouTube Music updates the lock screen (the only signal at the change) once the new song
+    /// is already playing, so songs timed from it ran late (Dard-e-Disco, 2026-11-28; São Paulo's tap
+    /// put it at ~3s). A line tapped within 2 min of such a start says by how much: the median of the
+    /// last 5 (within 8s, else it was a jump, not a correction) is taken off every later start.
+    private var startLagMs = UserDefaults.standard.integer(forKey: "youtubeMusic.startLagMs")
+    private var lagSamples: [Int] = []
+
+    private func learnStartLag(tappedMs ms: Int, at now: Date) {
+        guard timeline.signalTimed, now.timeIntervalSince(timeline.acceptedAt) < 120,
+              let predicted = timeline.positionMs(at: now), abs(ms - predicted) < 8_000 else { return }
+        lagSamples = Array((lagSamples + [startLagMs + ms - predicted]).suffix(5))
+        let lag = Self.startLag(fromSamples: lagSamples)
+        EventLog.log("youtube music start lag \(startLagMs)→\(lag)ms (tap \(ms - predicted)ms off, median of \(lagSamples.count))")
+        startLagMs = lag
+        UserDefaults.standard.set(lag, forKey: "youtubeMusic.startLagMs")
+    }
+
+    /// Median of the samples, within -3…6 s.
+    nonisolated static func startLag(fromSamples s: [Int]) -> Int {
+        min(max(s.sorted()[s.count / 2], -3_000), 6_000)
+    }
 
     private func poll() {
         polling = true
@@ -249,7 +278,7 @@ final class YouTubeMusicSource: ObservableObject {
             defer { polling = false }
             do {
                 guard let top = try await Self.historyTop() else { return }
-                if timeline.history(top, at: Date()) {
+                if timeline.history(top, at: Date(), lagMs: startLagMs) {
                     EventLog.log("youtube music song \"\(top.title)\" \(timeline.positionKnown ? "timed from its start signal" : "position unknown")")
                 }
                 lastError = nil
