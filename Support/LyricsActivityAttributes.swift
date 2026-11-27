@@ -8,6 +8,9 @@ import ActivityKit
 /// SyncEngine). It pushes a ready-to-render `ContentState` on each line change. The widget
 /// just draws it — this is the only design that survives ActivityKit's push throttling.
 struct LyricsActivityAttributes: ActivityAttributes {
+    /// The lock screen's line slide (the widget animates it; the app sends each line this much early too).
+    static let slideSeconds: TimeInterval = 0.45
+
     struct ContentState: Codable, Hashable {
         var title: String
         var artist: String

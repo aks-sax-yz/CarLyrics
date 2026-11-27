@@ -163,6 +163,7 @@ struct LyricsLockScreenView: View {
                     // The phone, away from CarPlay: the app pushes each line and iOS slides the next one
                     // up into place, like Apple Music's lyrics. Only the current line's parts are clocked.
                     let mine = lines.count > 1 ? parts.filter { $0.at < lines[1].at } : parts
+                    let _ = RenderStamp.note(line: current.at) // the app learns this iPhone's delay from it
                     VStack(alignment: .leading, spacing: 8) {
                         ClockedText(lines: mine, fallback: "", style: style, wordFontSize: words, revealFirst: false,
                                     glow: !(state.background?.wantsDarkText ?? false))
@@ -175,7 +176,7 @@ struct LyricsLockScreenView: View {
                     }
                     .id(current.at)
                     .transition(.push(from: .bottom))
-                    .animation(.smooth(duration: 0.45), value: current.at)
+                    .animation(.smooth(duration: LyricsActivityAttributes.slideSeconds), value: current.at)
                 } else {
                     // On CarPlay the lock screen is a second copy nobody reads while driving, and iOS ended
                     // the activity ~1s after the lock screen lit up in 8 of 12 recent kills: draw only the

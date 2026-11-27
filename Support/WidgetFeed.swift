@@ -72,3 +72,23 @@ enum AppGroup {
 
     static var feedURL: URL? { url?.appendingPathComponent("widget-feed.json") }
 }
+
+/// When the lock screen first drew each line's slide (`LyricsActivityView`), so the app can learn this
+/// iPhone's delay from push to screen and push each line that much early (`NowPlayingCoordinator.slideLead`).
+/// iPhones differ, so a fixed head start would be early on one and late on another (Akshat, 2026-11-27).
+enum RenderStamp {
+    private static var url: URL? { AppGroup.url?.appendingPathComponent("render-stamp") }
+
+    /// Widget side. `line`: the slide's first line time, which names the push.
+    static func note(line: Date) {
+        guard let url, read()?.line != line else { return }
+        try? "\(line.timeIntervalSinceReferenceDate) \(Date().timeIntervalSinceReferenceDate)"
+            .write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    static func read() -> (line: Date, drawn: Date)? {
+        guard let url, let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        let p = text.split(separator: " ").compactMap { Double($0) }
+        return p.count == 2 ? (Date(timeIntervalSinceReferenceDate: p[0]), Date(timeIntervalSinceReferenceDate: p[1])) : nil
+    }
+}

@@ -276,6 +276,7 @@ final class NowPlayingCoordinator: ObservableObject {
                 var blanked: UInt64 = 0
                 notify_get_state(token, &blanked)
                 MainActor.assumeIsolated {
+                    NowPlayingCoordinator.screenLit = blanked != 1
                     EventLog.log("screen \(blanked == 1 ? "off" : "on") locked=\(!UIApplication.shared.isProtectedDataAvailable)")
                 }
             }
@@ -799,7 +800,8 @@ final class NowPlayingCoordinator: ObservableObject {
             // The slide plays when iOS draws the push, so each line goes out `slideLead` early, timed
             // by the loop (`nextTickDelay`), not on the next 1s tick: it scrolled with the line half
             // sung (2026-11-27). Indexed from the same anchor the widget's clock runs from.
-            let ahead = Date().addingTimeInterval(Self.slideLead)
+            if slide { learnSlideLead() }
+            let ahead = Date().addingTimeInterval(slideLead)
             let windowIdx = slide && !lineDates.isEmpty ? lineDates.lastIndex { $0 <= ahead } : idx
             state.lines = Self.lyricWindow(lyrics, index: windowIdx, songStart: start, userOffsetMs: engine.userOffsetMs,
                                            words: words, slide: slide)
@@ -813,6 +815,7 @@ final class NowPlayingCoordinator: ObservableObject {
         publishWidgetFeed()
         await liveActivity.ensureActivity(songId: playback.track.identityKey, initial: state)
         if state.lines?.contains(where: { $0.w != nil }) == true { lastWordPush = Date() }
+        noteSlideSent(state)
         await liveActivity.update(state)
     }
 
@@ -820,14 +823,44 @@ final class NowPlayingCoordinator: ObservableObject {
     /// delays those pushes 10–30s (2026-11-14 drive), so CarPlay keeps the clocked window.
     private var slides: Bool { !isCarPlayConnected && (lineTransition == .instant || lineTransition == .karaoke) }
 
-    /// How early a line's push goes out: iOS's delivery plus about half the 0.45s slide, so the line
-    /// is in place as it starts. ponytail: a guess from "half a line late"; tune from the next test.
-    static let slideLead: TimeInterval = 0.5
+    /// How early a line's push goes out: this iPhone's delay from push to the widget drawing it (median of
+    /// the last 9, from `RenderStamp`) plus the slide, so the line is in place as it starts. Learnt per
+    /// phone and kept across launches; 0.6s until the first measurement.
+    private var slideLead = UserDefaults.standard.object(forKey: "slide.lead") as? Double ?? 0.6
+    /// Each slide's first line time → when its push went out, until the widget reports drawing it.
+    private var slideSent: [Date: Date] = [:]
+    private var drawDelays: [Double] = []
+    /// Off while the display is dark: iOS draws late then, or not at all.
+    static var screenLit = true
+
+    nonisolated static func slideLead(fromDrawDelays d: [Double]) -> Double {
+        min(max(d.sorted()[d.count / 2] + LyricsActivityAttributes.slideSeconds, LyricsActivityAttributes.slideSeconds), 2)
+    }
+
+    private func learnSlideLead() {
+        guard let stamp = RenderStamp.read(), let sent = slideSent.removeValue(forKey: stamp.line) else { return }
+        let delay = stamp.drawn.timeIntervalSince(sent)
+        guard Self.screenLit, delay > 0, delay < 3 else { return }
+        drawDelays = Array((drawDelays + [delay]).suffix(9))
+        let lead = Self.slideLead(fromDrawDelays: drawDelays)
+        guard abs(lead - slideLead) >= 0.05 else { return }
+        EventLog.log("slide lead \(Int(slideLead * 1000))→\(Int(lead * 1000))ms (drawn \(Int(delay * 1000))ms after its push, median of \(drawDelays.count))")
+        slideLead = lead
+        UserDefaults.standard.set(lead, forKey: "slide.lead")
+    }
+
+    /// Remember when each new slide goes out (its first push only), for `learnSlideLead`.
+    private func noteSlideSent(_ state: LyricsActivityAttributes.ContentState) {
+        guard state.slide == true, let key = state.lines?.first?.at, slideSent[key] == nil else { return }
+        let now = Date()
+        slideSent = slideSent.filter { now.timeIntervalSince($0.value) < 10 }
+        slideSent[key] = now
+    }
 
     /// The loop's pause: 1s, or until the lock screen's next line push is due.
     private var nextTickDelay: TimeInterval {
         guard slides else { return 1 }
-        let ahead = Date().addingTimeInterval(Self.slideLead)
+        let ahead = Date().addingTimeInterval(slideLead)
         guard let next = lineDates.first(where: { $0 > ahead }) else { return 1 }
         return min(1, max(0.05, next.timeIntervalSince(ahead)))
     }
