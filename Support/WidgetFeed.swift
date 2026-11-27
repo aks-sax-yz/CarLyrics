@@ -58,7 +58,9 @@ struct WidgetFeed: Codable, Equatable {
 /// The shared container the app and widget both see. Its ID differs per install: Xcode uses
 /// `group.com.akshatsaxena01.carlyrics`; SideStore (like AltStore) re-registers it with the team ID
 /// on the end, `group.<…>.carlyrics.<TEAMID>`, matching the bundle ID it gives the app, and lists
-/// it under `ALTAppGroups` in Info.plist. So try those and use whichever iOS actually grants.
+/// it under `ALTAppGroups` in Info.plist. So try those, most likely granted first: iOS 27 hands out a
+/// private container even for an ID it doesn't grant, so the first answer wins (2026-11-28: a test build
+/// with the SideStore bundle ID but Xcode's group had the app and the widget each in a folder of its own).
 enum AppGroup {
     static let url: URL? = {
         var bundleID = Bundle.main.bundleIdentifier ?? ""
@@ -66,7 +68,7 @@ enum AppGroup {
             bundleID = bundleID.split(separator: ".").dropLast().joined(separator: ".")
         }
         let candidates = (Bundle.main.object(forInfoDictionaryKey: "ALTAppGroups") as? [String] ?? [])
-            + ["group." + bundleID, "group.com.akshatsaxena01.carlyrics"]
+            + ["group.com.akshatsaxena01.carlyrics", "group." + bundleID]
         return candidates.lazy.compactMap { FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0) }.first
     }()
 
