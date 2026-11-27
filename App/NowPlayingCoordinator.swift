@@ -272,11 +272,12 @@ final class NowPlayingCoordinator: ObservableObject {
             // (Akshat's lead, 2026-11-19). ponytail: SpringBoard's Darwin notification, not public
             // API; if a future iOS stops posting it, these lines just stop appearing.
             var screenToken: Int32 = 0
-            notify_register_dispatch("com.apple.springboard.hasBlankedScreen", &screenToken, .main) { token in
+            notify_register_dispatch("com.apple.springboard.hasBlankedScreen", &screenToken, .main) { [weak self] token in
                 var blanked: UInt64 = 0
                 notify_get_state(token, &blanked)
                 MainActor.assumeIsolated {
                     NowPlayingCoordinator.screenLit = blanked != 1
+                    if blanked != 1 { self?.probeOnGlance() }
                     EventLog.log("screen \(blanked == 1 ? "off" : "on") locked=\(!UIApplication.shared.isProtectedDataAvailable)")
                 }
             }
@@ -812,6 +813,7 @@ final class NowPlayingCoordinator: ObservableObject {
                 state.lines = Self.lyricWindow(lyrics, index: windowIdx, songStart: start, userOffsetMs: engine.userOffsetMs,
                                                words: words, slide: slide)
             }
+            if slide { state.probe = probe(for: state.lines?.first?.at) }
             state.slide = slide ? true : nil
             state.lite = wordsOff ? true : nil
             // ActivityKit drops content over 4KB; long romanized lines can get there.
@@ -835,7 +837,34 @@ final class NowPlayingCoordinator: ObservableObject {
     /// 0.4s until the first measurement.
     private var slideLead = UserDefaults.standard.object(forKey: "slide.lead") as? Double ?? 0.4
     /// Each slide's first line time → when its push went out, until the widget reports drawing it.
-    private var slideSent: [Date: Date] = [:]
+    private var slideSent: [Double: Date] = [:]
+    /// Test pushes due after the screen lit up (`probeOnGlance`), and the one on screen with its line.
+    private var probesLeft = 0
+    private var nextProbeAt = Date.distantFuture
+    private var probeKey: Double?
+    private var probeLine: Date?
+
+    /// The screen lit up, so the lock screen is showing (it always comes first, even before Face ID
+    /// unlocks): measure the draw delay now with three test pushes, instead of waiting for lines to
+    /// come by (Akshat, 2026-11-27). Until 9 delays are known; lines keep the median fresh after that.
+    private func probeOnGlance() {
+        guard slides, drawDelays.count < 9 else { return }
+        probesLeft = 3
+        nextProbeAt = Date()
+    }
+
+    /// The probe for this push: a fresh one when due (0.35s after the last, so each is drawn on its
+    /// own), kept until the slide's first line changes.
+    private func probe(for line: Date?) -> Double? {
+        if probesLeft > 0, nextProbeAt <= Date() {
+            probesLeft -= 1
+            nextProbeAt = Date().addingTimeInterval(0.35)
+            probeKey = Date().timeIntervalSinceReferenceDate
+            probeLine = line
+        }
+        if probeLine != line { probeKey = nil }
+        return probeKey
+    }
     private var drawDelays: [Double] = []
     /// Off while the display is dark: iOS draws late then, or not at all.
     static var screenLit = true
@@ -872,7 +901,7 @@ final class NowPlayingCoordinator: ObservableObject {
             slideWidth = stamp.width
             UserDefaults.standard.set(stamp.width, forKey: "slide.width")
         }
-        guard let sent = slideSent.removeValue(forKey: stamp.line) else { return }
+        guard let sent = slideSent.removeValue(forKey: stamp.key) else { return }
         let delay = stamp.drawn.timeIntervalSince(sent)
         guard Self.screenLit, delay > 0, delay < 3 else { return }
         drawDelays = Array((drawDelays + [delay]).suffix(9))
@@ -885,7 +914,8 @@ final class NowPlayingCoordinator: ObservableObject {
 
     /// Remember when each new slide goes out (its first push only), for `learnSlideLead`.
     private func noteSlideSent(_ state: LyricsActivityAttributes.ContentState) {
-        guard state.slide == true, let key = state.lines?.first?.at, slideSent[key] == nil else { return }
+        guard state.slide == true, let key = state.probe ?? state.lines?.first?.at.timeIntervalSinceReferenceDate,
+              slideSent[key] == nil else { return }
         let now = Date()
         slideSent = slideSent.filter { now.timeIntervalSince($0.value) < 10 }
         slideSent[key] = now
@@ -896,8 +926,9 @@ final class NowPlayingCoordinator: ObservableObject {
         guard slides, !lineDates.isEmpty else { return 1 }
         let ahead = Date().addingTimeInterval(slideLead)
         let dates = slidePartsCache?.parts.map(\.at) ?? lineDates
-        guard let next = dates.first(where: { $0 > ahead }) else { return 1 }
-        return min(1, max(0.05, next.timeIntervalSince(ahead)))
+        let toLine = dates.first(where: { $0 > ahead })?.timeIntervalSince(ahead) ?? 1
+        let toProbe = probesLeft > 0 ? nextProbeAt.timeIntervalSinceNow : 1
+        return min(1, max(0.05, min(toLine, toProbe)))
     }
 
     /// Safety net for the heavy extras: if iOS ends the Live Activity within a minute of an update

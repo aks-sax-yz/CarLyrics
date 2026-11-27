@@ -79,22 +79,22 @@ enum AppGroup {
 enum RenderStamp {
     private static var url: URL? { AppGroup.url?.appendingPathComponent("render-stamp") }
 
-    /// Widget side. `line`: the slide's first line time, which names the push. `width`: the lyrics'
-    /// width, so the app can cut long lines exactly as LyricFit does here and push each part.
+    /// Widget side. `key` names the push: its probe, else the slide's first line time. `width`: the
+    /// lyrics' width, so the app can cut long lines exactly as LyricFit does here and push each part.
     /// iOS lays the view out more than once, first at a throwaway size (19pt seen in the simulator), so a
-    /// line's later, wider layout updates the width but keeps the first draw's time.
-    static func note(line: Date, width: CGFloat) {
+    /// push's later, wider layout updates the width but keeps the first draw's time.
+    static func note(key: Double, width: CGFloat) {
         guard let url else { return }
         let old = read()
-        guard old?.line != line || Double(width) > old?.width ?? 0 else { return }
-        let drawn = old?.line == line ? old!.drawn : Date()
-        try? "\(line.timeIntervalSinceReferenceDate) \(drawn.timeIntervalSinceReferenceDate) \(Double(width))"
+        guard old?.key != key || Double(width) > old?.width ?? 0 else { return }
+        let drawn = old?.key == key ? old!.drawn : Date()
+        try? "\(key) \(drawn.timeIntervalSinceReferenceDate) \(Double(width))"
             .write(to: url, atomically: true, encoding: .utf8)
     }
 
-    static func read() -> (line: Date, drawn: Date, width: Double)? {
+    static func read() -> (key: Double, drawn: Date, width: Double)? {
         guard let url, let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
         let p = text.split(separator: " ").compactMap { Double($0) }
-        return p.count == 3 ? (Date(timeIntervalSinceReferenceDate: p[0]), Date(timeIntervalSinceReferenceDate: p[1]), p[2]) : nil
+        return p.count == 3 ? (p[0], Date(timeIntervalSinceReferenceDate: p[1]), p[2]) : nil
     }
 }

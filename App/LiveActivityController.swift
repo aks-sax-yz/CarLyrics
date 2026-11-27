@@ -206,6 +206,7 @@ final class LiveActivityController {
         if state.lines != old?.lines { why.append("window") }
         if state.currentLine != old?.currentLine || state.nextLine != old?.nextLine { why.append("line") }
         if old != nil, state.background != old?.background || state.transition != old?.transition { why.append("style") }
+        if state.probe != nil, state.probe != old?.probe { why.append("probe") }
         let lines = state.lines ?? []
         let until = lines.last.map { " until=\($0.at.formatted(date: .omitted, time: .standard))" } ?? ""
         let bytes = (try? JSONEncoder().encode(state).count) ?? -1

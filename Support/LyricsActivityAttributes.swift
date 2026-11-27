@@ -51,6 +51,9 @@ struct LyricsActivityAttributes: ActivityAttributes {
         /// Settings › Diagnostics › CarPlay Update Test: the update number (one every 2s from `songStart`).
         /// The widget shows a test card instead of the lyrics. nil = normal.
         var test: Int? = nil
+        /// A test update right after the screen lights up: nothing on screen changes, but the widget's
+        /// `RenderStamp` names it, so the app measures this iPhone's draw delay at the first glance.
+        var probe: Double? = nil
     }
 
     /// Line-switch styles. Slide/Wipe/Karaoke switch on iOS's clock (only timer views animate in a
