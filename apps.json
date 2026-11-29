@@ -28,6 +28,15 @@
       "versions": [
         {
           "version": "1.0",
+          "buildVersion": "17",
+          "date": "2026-11-29T13:12:11Z",
+          "localizedDescription": "Build 17 (unsigned IPA for SideStore).",
+          "downloadURL": "https://github.com/aks-sax-yz/CarLyrics/releases/download/v1.0-17/CarLyrics.ipa",
+          "size": 2435245,
+          "minOSVersion": "26.0"
+        },
+        {
+          "version": "1.0",
           "buildVersion": "16",
           "date": "2026-11-29T13:07:47Z",
           "localizedDescription": "Build 16 (unsigned IPA for SideStore).",
@@ -153,10 +162,10 @@
           "minOSVersion": "26.0"
         }
       ],
-      "downloadURL": "https://github.com/aks-sax-yz/CarLyrics/releases/download/v1.0-16/CarLyrics.ipa",
+      "downloadURL": "https://github.com/aks-sax-yz/CarLyrics/releases/download/v1.0-17/CarLyrics.ipa",
       "version": "1.0",
-      "versionDate": "2026-11-29T13:07:47Z",
-      "size": 2434861
+      "versionDate": "2026-11-29T13:12:11Z",
+      "size": 2435245
     }
   ],
   "news": []
