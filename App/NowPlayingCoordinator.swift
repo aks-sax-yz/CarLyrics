@@ -928,8 +928,12 @@ final class NowPlayingCoordinator: ObservableObject {
     private func slideParts(_ lyrics: TimedLyrics, start: Date, words: Bool) -> [LyricsActivityAttributes.TimedLine]? {
         // In the car (Karaoke 2) the lines are cut to CarPlay's width and size (the widget's LyricsSmallView);
         // the lock screen shows the same, shorter parts.
-        let car = isCarPlayConnected ? RenderStamp.readCar() : nil
-        guard let width = car ?? slideWidth else { return nil }
+        // Widths as the widget reports them (RenderStamp), else guessed: on Akshat's phone the report never
+        // arrived (2026-11-29: the App Group folder was empty), so long lines went out whole and the widget's
+        // two layers cut them differently. ponytail: the guesses are calibration knobs, a report replaces them.
+        let car = isCarPlayConnected ? RenderStamp.readCar() ?? 203 : nil // his car's 227 pt box minus padding
+        let screen = UIScreen.main.bounds
+        let width = car ?? slideWidth ?? Double(min(screen.width, screen.height)) - 52 // 350 of 402 pt (simulator report)
         let size: CGFloat = car == nil ? 20 : (carPlayProgress ? 18 : 20)
         let rows = lineTransition.lineStyle == .karaoke || car != nil ? 1 : 2
         let key = "\(lyrics.lines.count)|\(lyrics.lines.last?.timeMs ?? 0)|\(lyrics.offsetMs)|\(engine.userOffsetMs)|\(start.timeIntervalSinceReferenceDate)|\(width)|\(size)|\(words)|\(rows)"

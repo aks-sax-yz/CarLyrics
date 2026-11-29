@@ -128,7 +128,7 @@ struct LyricsSmallView: View {
                     if state.slide == true, !lines.isEmpty {
                         // Karaoke 2: the app pushes each line and the next one moves up into place, as on the
                         // lock screen. A line wider than the box still cuts between its parts.
-                        SlideColumn(state: state, width: geo.size.width, currentFont: .lyric(big), nextFont: .lyric(small),
+                        SlideColumn(state: state, currentFont: .lyric(big), nextFont: .lyric(small),
                                     size: big, currentRows: 1, nextRows: 1, showNext: showNext, spacing: 2, glow: glow)
                     } else {
                         VStack(alignment: .leading, spacing: 2) {
@@ -200,7 +200,7 @@ struct LyricsLockScreenView: View {
                     // The app pushes each line (each part of a long one) and the next one moves up into place,
                     // like Apple Music's lyrics: on the phone, and in the car with Karaoke 2.
                     let _ = RenderStamp.note(key: state.probe ?? current.at.timeIntervalSinceReferenceDate, width: geo.size.width) // the app learns this iPhone's delay and the width
-                    SlideColumn(state: state, width: geo.size.width, currentFont: .lyric(20), nextFont: .system(size: 17),
+                    SlideColumn(state: state, currentFont: .lyric(20), nextFont: .system(size: 17),
                                 size: 20, currentRows: rows, nextRows: 2, glow: !(state.background?.wantsDarkText ?? false))
                 } else {
                     // On CarPlay the lock screen is a second copy nobody reads while driving, and iOS ended
@@ -455,7 +455,6 @@ struct ClockedText: View {
 /// didn't move at all; plain text does both properly (simulator frames).
 struct SlideColumn: View {
     let state: LyricsActivityAttributes.ContentState
-    let width: CGFloat
     let currentFont: Font, nextFont: Font
     /// The current line's size: Karaoke sweeps at it, and the app cuts lines to fit it.
     let size: CGFloat
@@ -485,10 +484,10 @@ struct SlideColumn: View {
                 .animation(.smooth(duration: LyricsActivityAttributes.slideSeconds), value: current.key)
                 if karaoke {
                     // Sung words in white over the grey row (and the glow), on iOS's clock. Its line changes
-                    // with each push but it stays put, so it neither moves nor flashes. A line wider than the
-                    // spot still cuts between its parts here.
-                    let parts = LyricFit.split([current], width: width, font: LyricFit.font(size), rows: 1)
-                    ClockedText(lines: parts, fallback: "", style: .karaoke, wordFontSize: size, revealFirst: false,
+                    // with each push but it stays put, so it neither moves nor flashes. Exactly the row's text,
+                    // never cut here: cut, it showed a later part over the whole line (2026-11-29). The app cuts
+                    // lines to fit before pushing them.
+                    ClockedText(lines: [current], fallback: "", style: .karaoke, wordFontSize: size, revealFirst: false,
                                 glow: glow, ink: state.ink, unsung: .clear)
                         .font(currentFont)
                         .lineLimit(1)
