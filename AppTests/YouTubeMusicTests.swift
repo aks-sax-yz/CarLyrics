@@ -26,6 +26,14 @@ final class YouTubeMusicTests: XCTestCase {
         XCTAssertTrue(tl.positionKnown)
     }
 
+    /// 18:35 drive log: a late "controls changed" 0.6 s after Janice STFU came in let history's flip back to Panda in.
+    func testTheLateSignalAfterAChangeDoesNotLetAFlipBackIn() {
+        var tl = playingA() // a2 accepted at 1.3
+        tl.signal(at: at(1.9), playState: false) // artwork
+        XCTAssertFalse(tl.history(song("a"), at: at(7)))
+        XCTAssertEqual(tl.song?.id, "a2")
+    }
+
     func testGoingBackToThePreviousSongNeedsASignal() {
         var tl = playingA()
         tl.signal(at: at(30), playState: false) // "previous"
@@ -62,6 +70,7 @@ final class YouTubeMusicTests: XCTestCase {
     func testAPauseTheFlagMissesKeepsThePlaceForTheResume() {
         var tl = playingA()
         tl.signal(at: at(20), playState: true) // paused; the flag stays on
+        tl.signal(at: at(20.08), playState: false) // its pair, 80 ms later (a call, 2026-11-28 18:39)
         tl.setPlaying(true, at: at(20.5))
         tl.settle(at: at(24.1))
         XCTAssertFalse(tl.positionKnown) // it may have been a drag: still ask

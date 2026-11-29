@@ -90,7 +90,9 @@ struct YTMTimeline: Codable, Equatable {
     mutating func history(_ top: Song, at now: Date) -> Bool {
         defer { fresh = false }
         guard top.id != song?.id else { return false }
-        if !fresh, recent.contains(top.id), lastSignal <= acceptedAt { return false } // a flip back
+        // A flip back, unless a signal came since. Not one within 1.5 s of the change: YouTube Music sends a
+        // late "controls changed" then (artwork), and it let a flip back in (2026-11-28 18:35, Janice → Panda).
+        if !fresh, recent.contains(top.id), lastSignal <= acceptedAt.addingTimeInterval(1.5) { return false }
         if let old = song?.id { recent = Array(([old] + recent.filter { $0 != top.id }).prefix(5)) }
         let timed = !fresh && now.timeIntervalSince(lastSignal) < 45
         song = top
@@ -125,7 +127,9 @@ struct YTMTimeline: Codable, Equatable {
         pausedMs = positionMs(at: s)
         start = nil
         playing = false
-        pausedAt = s
+        // A pause sends "playing changed" and "controls changed" together, in either order: the later one
+        // isn't the resume (2026-11-28 18:39, a call: the clock ran on through it).
+        pausedAt = lastSignal.timeIntervalSince(s) < 1 ? lastSignal : s
         guessed = true
     }
 
