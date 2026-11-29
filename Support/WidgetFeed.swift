@@ -62,7 +62,10 @@ struct WidgetFeed: Codable, Equatable {
 /// iOS 27 hands out a private container even for an ID it doesn't grant, and a test build (SideStore's
 /// bundle ID, Xcode's group) had the app and the widget each in a folder of its own (2026-11-28).
 enum AppGroup {
-    static let url: URL? = {
+    static var url: URL? { id.flatMap { FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0) } }
+
+    /// The group picked (see above).
+    static let id: String? = {
         var bundleID = Bundle.main.bundleIdentifier ?? ""
         if Bundle.main.bundlePath.hasSuffix(".appex") { // the widget: <app id>.widget → <app id>
             bundleID = bundleID.split(separator: ".").dropLast().joined(separator: ".")
@@ -73,8 +76,8 @@ enum AppGroup {
         // profile can allow more: a test build's allows SideStore's group too, the widget's only Xcode's).
         let widget = widgetGroups
         let granted = candidates.filter { widget?.contains($0) ?? true }
-        return (granted.isEmpty ? candidates : granted).lazy
-            .compactMap { FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0) }.first
+        return (granted.isEmpty ? candidates : granted)
+            .first { FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0) != nil }
     }()
 
     /// The App Groups in the widget's provisioning profile (read by the app from inside its bundle, and
@@ -99,7 +102,7 @@ enum AppGroup {
         let ids = ["group.com.akshatsaxena01.carlyrics", "group." + (Bundle.main.bundleIdentifier ?? "")]
         let each = ids.map { "\($0.suffix(12))→\(fm.containerURL(forSecurityApplicationGroupIdentifier: $0)?.lastPathComponent ?? "nil")" }
         let files = url.flatMap { try? fm.contentsOfDirectory(atPath: $0.path) } ?? []
-        return "picked=\(url?.lastPathComponent ?? "nil") \(each.joined(separator: " ")) widgetGroups=\(widgetGroups ?? ["nil"]) files=\(files.sorted())"
+        return "picked=\(id ?? "nil") \(url?.lastPathComponent ?? "nil") \(each.joined(separator: " ")) widgetGroups=\(widgetGroups ?? ["nil"]) files=\(files.sorted()) stamp=\(RenderStamp.read().map { "\(Int($0.width))pt" } ?? "none") car=\(RenderStamp.readCar().map { "\(Int($0))pt" } ?? "none")"
     }
 }
 
@@ -107,36 +110,32 @@ enum AppGroup {
 /// iPhone's delay from push to screen and push each line that much early (`NowPlayingCoordinator.slideLead`).
 /// iPhones differ, so a fixed head start would be early on one and late on another (Akshat, 2026-11-27).
 enum RenderStamp {
-    private static var url: URL? { AppGroup.url?.appendingPathComponent("render-stamp") }
+    /// In the group's shared settings, not a file: on Akshat's phone the widget's file writes to the shared folder
+    /// never landed (2026-11-30: the app saw its own files there, none of the widget's), though reads worked.
+    private static var shared: UserDefaults? { AppGroup.id.flatMap { UserDefaults(suiteName: $0) } }
 
     /// Widget side. `key` names the push: its probe, else the slide's first line time. `width`: the
     /// lyrics' width, so the app can cut long lines exactly as LyricFit does here and push each part.
     /// iOS lays the view out more than once, first at a throwaway size (19pt seen in the simulator), so a
     /// push's later, wider layout updates the width but keeps the first draw's time.
     static func note(key: Double, width: CGFloat) {
-        guard let url else { return }
         let old = read()
         guard old?.key != key || Double(width) > old?.width ?? 0 else { return }
         let drawn = old?.key == key ? old!.drawn : Date()
-        try? "\(key) \(drawn.timeIntervalSinceReferenceDate) \(Double(width))"
-            .write(to: url, atomically: true, encoding: .utf8)
+        shared?.set("\(key) \(drawn.timeIntervalSinceReferenceDate) \(Double(width))", forKey: "render-stamp")
     }
 
     /// CarPlay's lyric width (Karaoke 2 slides there too, so the app cuts lines to the car's width). Written only
     /// when it changes, skipping the throwaway layouts.
     static func noteCar(width: CGFloat) {
-        guard width >= 100, let url = carURL, Double(width) != readCar() else { return }
-        try? "\(Double(width))".write(to: url, atomically: true, encoding: .utf8)
+        guard width >= 100, Double(width) != readCar() else { return }
+        shared?.set(Double(width), forKey: "carplay-width")
     }
 
-    static func readCar() -> Double? {
-        carURL.flatMap { try? String(contentsOf: $0, encoding: .utf8) }.flatMap(Double.init)
-    }
-
-    private static var carURL: URL? { AppGroup.url?.appendingPathComponent("carplay-width") }
+    static func readCar() -> Double? { shared?.object(forKey: "carplay-width") as? Double }
 
     static func read() -> (key: Double, drawn: Date, width: Double)? {
-        guard let url, let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        guard let text = shared?.string(forKey: "render-stamp") else { return nil }
         let p = text.split(separator: " ").compactMap { Double($0) }
         return p.count == 3 ? (p[0], Date(timeIntervalSinceReferenceDate: p[1]), p[2]) : nil
     }
