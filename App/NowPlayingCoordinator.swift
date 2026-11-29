@@ -184,6 +184,8 @@ final class NowPlayingCoordinator: ObservableObject {
     }
     private var lastSpotifyPoll: Date?
     private var spotifyAnchor: PlaybackState?
+    /// The last poll that said Spotify was playing.
+    private var spotifyPlayingAt = Date.distantPast
     private var spotifyStarts: [Date] = []
     private var spotifyStartsTrack: String?
     private var loopTask: Task<Void, Never>?
@@ -552,9 +554,14 @@ final class NowPlayingCoordinator: ObservableObject {
             let sp = spotify.isLoggedIn ? await spotifyPlayback() : nil
             if let sp, sp.isPlaying { knownSourcePlayedAt = Date(); youTube.otherPlaying(); return sp }
             let knownAt = max(knownSourcePlayedAt, appleMusic.changedAt)
-            if let yt = youTube.sampleNow(otherSourceAt: knownAt),
-               Self.youTubeMayLead(songSince: youTube.songSince, playSignal: youTube.lastPlaySignal, knownSourceAt: knownAt),
-               yt.isPlaying || track?.source == .youtubeMusic { return yt }
+            if let yt = youTube.sampleNow(otherSourceAt: knownAt) {
+                // Already the song and still playing: it keeps the lyrics (an Apple Music notice while it stays
+                // paused used to hand them to its paused song). Otherwise it needs something Apple Music
+                // and Spotify didn't cause.
+                if track?.source == .youtubeMusic && yt.isPlaying { return yt }
+                if Self.youTubeMayLead(songSince: youTube.songSince, playSignal: youTube.lastPlaySignal, knownSourceAt: knownAt),
+                   yt.isPlaying || track?.source == .youtubeMusic { return yt }
+            }
             return sp ?? appleMusic.sampleNow()
         #if targetEnvironment(simulator)
         case .demo:
@@ -582,8 +589,12 @@ final class NowPlayingCoordinator: ObservableObject {
             let smoothed = Self.smoothedStart(&spotifyStarts, adding: start)
             if state.isPlaying { state.sampledAt = smoothed.addingTimeInterval(Double(state.positionMs) / 1000) }
             spotifyAnchor = state
+            if state.isPlaying { spotifyPlayingAt = now }
             return state
         } catch SpotifyClient.SpotifyError.notPlaying {
+            // Mid-song Spotify sometimes answers "nothing playing" for one poll (2026-11-28 19:01 and 19:15:
+            // Apple Music's paused song took the lyrics each time): keep the song for 10 s.
+            if spotifyAnchor?.isPlaying == true, now.timeIntervalSince(spotifyPlayingAt) < 10 { return spotifyAnchor }
             spotifyAnchor = nil
             return nil
         } catch SpotifyClient.SpotifyError.unauthorized {
