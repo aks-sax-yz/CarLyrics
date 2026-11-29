@@ -492,10 +492,9 @@ struct SlideColumn: View {
                         .font(currentFont)
                         .lineLimit(1)
                         // Not before the line has slid into place: lit words sat above the grey line still coming
-                        // up (2026-11-29). The app sends each line half a slide early (`slideLead`), so it lands
-                        // about then. Tuned by eye in the simulator: 0.15 s still showed both layers, 0.225 s lit the
-                        // first word late (Akshat: "0.2 should be fine"). Words sung meanwhile light up together.
-                        .mask { Step(at: current.at.addingTimeInterval(0.2), duration: 0.005) }
+                        // up (2026-11-29). The app sends each line a whole slide early (`slideLead`), so it has
+                        // landed as it starts; 50 ms covers a late draw.
+                        .mask { Step(at: current.at.addingTimeInterval(0.05), duration: 0.005) }
                 }
             }
         }

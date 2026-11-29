@@ -248,6 +248,7 @@ final class NowPlayingCoordinator: ObservableObject {
         handleCarPlayRouteChange()
         guard loopTask == nil else { return }
         EventLog.log("app start state=\(Self.appState) widgetGroup=\(AppGroup.url != nil) build=\(Bundle.main.infoDictionary?["CFBundleVersion"] ?? "?") mode=\(sourceMode.rawValue) carplay=\(isCarPlayConnected)")
+        EventLog.log("app group \(AppGroup.describe)") // diagnostic: is the folder shared with the widget?
         // Observer only once — start() can re-run from SwiftUI onAppear without meaning "restart".
         // Block observer on the main queue: AVAudioSession can post route changes off the main
         // thread, and a selector into this @MainActor class would trip Swift 6's isolation check.
@@ -876,9 +877,11 @@ final class NowPlayingCoordinator: ObservableObject {
     }
 
     /// How early a line's push goes out: this iPhone's delay from push to the widget drawing it (median of
-    /// the last 9, from `RenderStamp`) plus half the slide. Learnt per phone and kept across launches;
-    /// 0.4s until the first measurement.
-    private var slideLead = UserDefaults.standard.object(forKey: "slide.lead") as? Double ?? 0.4
+    /// the last 9, from `RenderStamp`) plus the whole slide, so the line has risen into place as it starts and
+    /// Karaoke's highlight (pinned: it turns white if it moves) lights the first word on time (Akshat,
+    /// 2026-11-30: "perfect sync"). Learnt per phone and kept across launches (a new key: the old one held
+    /// half a slide); 0.65 s until the first measurement.
+    private var slideLead = UserDefaults.standard.object(forKey: "slide.lead2") as? Double ?? 0.65
     /// Each slide's first line time → when its push went out, until the widget reports drawing it.
     private var slideSent: [Double: Date] = [:]
     /// Test pushes due after the screen lit up (`probeOnGlance`), and the one on screen with its line.
@@ -915,7 +918,7 @@ final class NowPlayingCoordinator: ObservableObject {
     /// The middle of the slide lands on the line's start (it ended there before, and looked early on lines
     /// sung right up to the next one, 2026-11-27).
     nonisolated static func slideLead(fromDrawDelays d: [Double]) -> Double {
-        min(max(d.sorted()[d.count / 2] + LyricsActivityAttributes.slideSeconds / 2, 0.2), 2)
+        min(max(d.sorted()[d.count / 2] + LyricsActivityAttributes.slideSeconds, 0.2), 2)
     }
 
     /// The lock screen's lyric width, as the widget last reported it (`RenderStamp`).
@@ -960,7 +963,7 @@ final class NowPlayingCoordinator: ObservableObject {
         guard abs(lead - slideLead) >= 0.05 else { return }
         EventLog.log("slide lead \(Int(slideLead * 1000))→\(Int(lead * 1000))ms (drawn \(Int(delay * 1000))ms after its push, median of \(drawDelays.count))")
         slideLead = lead
-        UserDefaults.standard.set(lead, forKey: "slide.lead")
+        UserDefaults.standard.set(lead, forKey: "slide.lead2")
     }
 
     /// Remember when each new slide goes out (its first push only), for `learnSlideLead`.

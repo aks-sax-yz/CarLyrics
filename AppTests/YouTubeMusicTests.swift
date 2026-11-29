@@ -140,11 +140,11 @@ final class YouTubeMusicTests: XCTestCase {
         XCTAssertFalse(lead(at(5), at(8), at(20)))
     }
 
-    /// The lock screen's head start: the median draw delay plus half the slide, within 0.2–2 s.
-    func testSlideLeadIsTheMedianDrawDelayPlusHalfTheSlide() {
+    /// The lock screen's head start: the median draw delay plus the whole slide, within 0.2–2 s.
+    func testSlideLeadIsTheMedianDrawDelayPlusTheSlide() {
         let lead = NowPlayingCoordinator.slideLead(fromDrawDelays:)
-        XCTAssertEqual(lead([0.1, 0.9, 0.2]), 0.425, accuracy: 0.001) // one slow draw doesn't move it
-        XCTAssertEqual(lead([0]), 0.225, accuracy: 0.001)
+        XCTAssertEqual(lead([0.1, 0.9, 0.2]), 0.65, accuracy: 0.001) // one slow draw doesn't move it
+        XCTAssertEqual(lead([0]), 0.45, accuracy: 0.001)
         XCTAssertEqual(lead([2.9, 2.8, 2.7]), 2, accuracy: 0.001)
     }
 

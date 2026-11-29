@@ -92,6 +92,15 @@ enum AppGroup {
     }
 
     static var feedURL: URL? { url?.appendingPathComponent("widget-feed.json") }
+
+    /// For events.log: the folder picked, each candidate's folder, the widget's groups and what's in the folder.
+    static var describe: String {
+        let fm = FileManager.default
+        let ids = ["group.com.akshatsaxena01.carlyrics", "group." + (Bundle.main.bundleIdentifier ?? "")]
+        let each = ids.map { "\($0.suffix(12))→\(fm.containerURL(forSecurityApplicationGroupIdentifier: $0)?.lastPathComponent ?? "nil")" }
+        let files = url.flatMap { try? fm.contentsOfDirectory(atPath: $0.path) } ?? []
+        return "picked=\(url?.lastPathComponent ?? "nil") \(each.joined(separator: " ")) widgetGroups=\(widgetGroups ?? ["nil"]) files=\(files.sorted())"
+    }
 }
 
 /// When the lock screen first drew each line's slide (`LyricsActivityView`), so the app can learn this
