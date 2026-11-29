@@ -371,12 +371,18 @@ struct ClockedText: View {
                             else { Step(at: lines[i].at, duration: 0.005) }
                         }
                         .mask {
-                            // Hidden once the next line has come in.
-                            if i + 1 < lines.count {
-                                // A cut takes 5ms: at 20ms a 60fps frame often caught it half done.
-                                Step(at: lines[i + 1].at, duration: wipe ? 0.4 : 0.005, inverted: true)
-                            } else { Color.black }
+                            // Hidden once the next line has come in. A cut takes 5ms: at 20ms a 60fps frame
+                            // often caught it half done. The last line gets one an hour on, not a plain
+                            // mask: a push adding its next line then changes no view, where a new mask
+                            // blurred the line being sung for 0.4 s (simulator, 2026-11-29).
+                            let end = i + 1 < lines.count ? lines[i + 1].at : lines[i].at.addingTimeInterval(3600)
+                            Step(at: end, duration: wipe ? 0.4 : 0.005, inverted: true)
                         }
+                        // iOS fades views a push adds or removes, and a fading line's timer masks start over,
+                        // so the sung lines leaving the window flashed back over the current one on every
+                        // window push (Akshat's 2026-11-28 CarPlay video). In and out at once instead.
+                        .transition(.identity)
+                        .contentTransition(.identity)
                 }
             }
         }
