@@ -60,18 +60,22 @@ struct LyricsActivityAttributes: ActivityAttributes {
     /// Live Activity: Slide and Karaoke hop the next line up through a halfway frame (LineHop), and
     /// slide for real on the phone from per-line pushes; Wipe sweeps left → right). `instant` is Slide's stored name from before it slid. Morph is SwiftUI's text morph, which iOS
     /// only plays on a pushed update, so it pushes per line and lags wherever iOS throttles those
-    /// (CarPlay / screen off: 10–30s on the 2026-11-14 drive).
+    /// (CarPlay / screen off: 10–30s on the 2026-11-14 drive). Karaoke 2 is Karaoke slid up by a push per line
+    /// everywhere, CarPlay included (Akshat, 2026-11-29: "add scroll inside karaoke"), where pushes can land late.
     enum Transition: String, Codable, CaseIterable, Identifiable {
-        case instant, wipe, karaoke, morph
+        case instant, wipe, karaoke, karaoke2, morph
         var id: String { rawValue }
         var label: String {
             switch self {
             case .instant: "Slide"
             case .wipe: "Wipe"
             case .karaoke: "Karaoke"
+            case .karaoke2: "Karaoke 2"
             case .morph: "Morph"
             }
         }
+        /// How a line is drawn: Karaoke 2 draws like Karaoke (it only adds the slide).
+        var lineStyle: Transition { self == .karaoke2 ? .karaoke : self }
     }
 
     struct TimedLine: Codable, Hashable {

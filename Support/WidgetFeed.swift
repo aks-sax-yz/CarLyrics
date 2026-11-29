@@ -113,6 +113,19 @@ enum RenderStamp {
             .write(to: url, atomically: true, encoding: .utf8)
     }
 
+    /// CarPlay's lyric width (Karaoke 2 slides there too, so the app cuts lines to the car's width). Written only
+    /// when it changes, skipping the throwaway layouts.
+    static func noteCar(width: CGFloat) {
+        guard width >= 100, let url = carURL, Double(width) != readCar() else { return }
+        try? "\(Double(width))".write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    static func readCar() -> Double? {
+        carURL.flatMap { try? String(contentsOf: $0, encoding: .utf8) }.flatMap(Double.init)
+    }
+
+    private static var carURL: URL? { AppGroup.url?.appendingPathComponent("carplay-width") }
+
     static func read() -> (key: Double, drawn: Date, width: Double)? {
         guard let url, let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
         let p = text.split(separator: " ").compactMap { Double($0) }

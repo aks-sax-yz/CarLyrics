@@ -836,7 +836,7 @@ final class NowPlayingCoordinator: ObservableObject {
             // pushes reached the CarPlay widget only every 10–30s).
             state.currentLine = ""
             state.nextLine = nil
-            let words = lineTransition == .karaoke && !wordsOff
+            let words = lineTransition.lineStyle == .karaoke && !wordsOff
             let slide = slides
             // The slide plays when iOS draws the push, so each line goes out `slideLead` early, timed
             // by the loop (`nextTickDelay`), not on the next 1s tick: it scrolled with the line half
@@ -870,7 +870,10 @@ final class NowPlayingCoordinator: ObservableObject {
 
     /// Away from CarPlay the lock screen slides lines up, from a push per line. In the car iOS
     /// delays those pushes 10–30s (2026-11-14 drive), so CarPlay keeps the clocked window.
-    private var slides: Bool { !isCarPlayConnected && (lineTransition == .instant || lineTransition == .karaoke) }
+    /// Karaoke 2 slides in the car too: Akshat's choice to try, knowing CarPlay may show the pushes late.
+    private var slides: Bool {
+        lineTransition == .karaoke2 || (!isCarPlayConnected && (lineTransition == .instant || lineTransition == .karaoke))
+    }
 
     /// How early a line's push goes out: this iPhone's delay from push to the widget drawing it (median of
     /// the last 9, from `RenderStamp`) plus half the slide. Learnt per phone and kept across launches;
@@ -923,13 +926,17 @@ final class NowPlayingCoordinator: ObservableObject {
     /// song clock. Nil until the widget has reported its width: it then cuts lines itself.
     /// ponytail: keyed by line count and last line time; a lyrics swap matching both reuses old parts.
     private func slideParts(_ lyrics: TimedLyrics, start: Date, words: Bool) -> [LyricsActivityAttributes.TimedLine]? {
-        guard let width = slideWidth else { return nil }
-        let rows = lineTransition == .karaoke ? 1 : 2
-        let key = "\(lyrics.lines.count)|\(lyrics.lines.last?.timeMs ?? 0)|\(lyrics.offsetMs)|\(engine.userOffsetMs)|\(start.timeIntervalSinceReferenceDate)|\(width)|\(words)|\(rows)"
+        // In the car (Karaoke 2) the lines are cut to CarPlay's width and size (the widget's LyricsSmallView);
+        // the lock screen shows the same, shorter parts.
+        let car = isCarPlayConnected ? RenderStamp.readCar() : nil
+        guard let width = car ?? slideWidth else { return nil }
+        let size: CGFloat = car == nil ? 20 : (carPlayProgress ? 18 : 20)
+        let rows = lineTransition.lineStyle == .karaoke || car != nil ? 1 : 2
+        let key = "\(lyrics.lines.count)|\(lyrics.lines.last?.timeMs ?? 0)|\(lyrics.offsetMs)|\(engine.userOffsetMs)|\(start.timeIntervalSinceReferenceDate)|\(width)|\(size)|\(words)|\(rows)"
         if let cache = slidePartsCache, cache.key == key { return cache.parts }
         let all = Self.lyricWindow(lyrics, index: 0, songStart: start, userOffsetMs: engine.userOffsetMs, words: words,
                                    slide: true, count: lyrics.lines.count)
-        let parts = LyricFit.split(all, width: width, font: LyricFit.font(20), rows: rows)
+        let parts = LyricFit.split(all, width: width, font: LyricFit.font(size), rows: rows)
         slidePartsCache = (key, parts)
         return parts
     }

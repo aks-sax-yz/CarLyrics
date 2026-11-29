@@ -51,7 +51,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Live Activity")
                 } footer: {
-                    Text("Album uses the artwork's color in Apple Music and falls back to the color above. Text turns black or white to stay readable. Morph animates each change but can lag on CarPlay. With the progress bar on, CarPlay lyrics are a little smaller so it fits.")
+                    Text("Album uses the artwork's color in Apple Music and falls back to the color above. Text turns black or white to stay readable. Karaoke 2 also slides each line up, on CarPlay too, where it can land late. Morph animates each change but can lag on CarPlay. With the progress bar on, CarPlay lyrics are a little smaller so it fits.")
                 }
 
                 Section {

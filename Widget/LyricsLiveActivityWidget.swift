@@ -62,12 +62,12 @@ struct IslandExpandedView: View {
         } else {
             VStack(spacing: 4) {
                 ClockedText(lines: lines, fallback: state.currentLine,
-                            style: state.transition == .karaoke ? .instant : state.transition ?? .instant)
+                            style: state.transition?.lineStyle == .karaoke ? .instant : state.transition?.lineStyle ?? .instant)
                     .font(.headline)
                     .multilineTextAlignment(.center)
                     .lineLimit(2)
                     .minimumScaleFactor(0.6)
-                NextLine(lines: lines, fallback: state.nextLine, style: state.transition ?? .instant)
+                NextLine(lines: lines, fallback: state.nextLine, style: state.transition?.lineStyle ?? .instant)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
@@ -120,19 +120,27 @@ struct LyricsSmallView: View {
                 // One row each at a fixed size: a line wider than the box is cut into parts shown in
                 // turn (LyricFit), never shrunk.
                 GeometryReader { geo in
-                    let style = state.transition ?? .instant
-                    let parts = LyricFit.split(state.lines ?? [], width: geo.size.width, font: LyricFit.font(big), rows: 1)
-                    let lite = state.lite == true
-                    VStack(alignment: .leading, spacing: 2) {
-                        ClockedText(lines: parts, fallback: state.currentLine, style: style, wordFontSize: big,
-                                    glow: !lite && !(state.background?.wantsDarkText ?? false))
-                            .font(.lyric(big))
-                            .lineLimit(1)
-                        if showNext {
-                            NextLine(lines: parts, fallback: state.nextLine, style: style)
-                                .font(.lyric(small))
-                                .opacity(NextLine.opacity)
+                    let _ = RenderStamp.noteCar(width: geo.size.width) // Karaoke 2 cuts lines to this in the car
+                    let style = state.transition?.lineStyle ?? .instant
+                    let lines = state.lines ?? []
+                    let parts = LyricFit.split(lines, width: geo.size.width, font: LyricFit.font(big), rows: 1)
+                    let glow = state.lite != true && !(state.background?.wantsDarkText ?? false)
+                    if state.slide == true, !lines.isEmpty {
+                        // Karaoke 2: the app pushes each line and the next one moves up into place, as on the
+                        // lock screen. A line wider than the box still cuts between its parts.
+                        SlideColumn(state: state, width: geo.size.width, currentFont: .lyric(big), nextFont: .lyric(small),
+                                    size: big, currentRows: 1, nextRows: 1, showNext: showNext, spacing: 2, glow: glow)
+                    } else {
+                        VStack(alignment: .leading, spacing: 2) {
+                            ClockedText(lines: parts, fallback: state.currentLine, style: style, wordFontSize: big, glow: glow, ink: state.ink, unsung: state.ink.opacity(0.4))
+                                .font(.lyric(big))
                                 .lineLimit(1)
+                            if showNext {
+                                NextLine(lines: parts, fallback: state.nextLine, style: style)
+                                    .font(.lyric(small))
+                                    .opacity(NextLine.opacity)
+                                    .lineLimit(1)
+                            }
                         }
                     }
                 }
@@ -183,33 +191,17 @@ struct LyricsLockScreenView: View {
                     .foregroundStyle(.secondary)
             }
             // Fixed sizes: lines too long for two rows are cut into parts shown in turn (LyricFit).
-            let style = state.transition ?? .instant
+            let style = state.transition?.lineStyle ?? .instant
             let rows = style == .karaoke ? 1 : 2
             GeometryReader { geo in
                 let lines = state.lines ?? []
-                let parts = LyricFit.split(lines, width: geo.size.width, font: LyricFit.font(20), rows: rows)
                 let words: CGFloat? = style == .karaoke ? 20 : nil
                 if state.slide == true, let current = lines.first {
-                    // The phone, away from CarPlay: the app pushes each line and iOS slides the next one
-                    // up into place, like Apple Music's lyrics. Only the current line's parts are clocked.
-                    let mine = lines.count > 1 ? parts.filter { $0.at < lines[1].at } : parts
+                    // The app pushes each line (each part of a long one) and the next one moves up into place,
+                    // like Apple Music's lyrics: on the phone, and in the car with Karaoke 2.
                     let _ = RenderStamp.note(key: state.probe ?? current.at.timeIntervalSinceReferenceDate, width: geo.size.width) // the app learns this iPhone's delay and the width
-                    VStack(alignment: .leading, spacing: 8) {
-                        ClockedText(lines: mine, fallback: "", style: style, wordFontSize: words, revealFirst: false,
-                                    glow: !(state.background?.wantsDarkText ?? false))
-                            .font(.lyric(20))
-                            .lineLimit(rows)
-                        // What comes next on the top row: the line's next part while a long line is cut
-                        // into parts (it showed the whole next line instead, 2026-11-27), then the next line.
-                        ClockedText(lines: Array(LyricFit.ahead(parts, by: 1).prefix(mine.count)), fallback: "",
-                                    placeholder: "", revealFirst: false)
-                            .font(.system(size: 17))
-                            .opacity(NextLine.opacity)
-                            .lineLimit(2)
-                    }
-                    .id(current.at)
-                    .transition(.push(from: .bottom))
-                    .animation(.smooth(duration: LyricsActivityAttributes.slideSeconds), value: current.at)
+                    SlideColumn(state: state, width: geo.size.width, currentFont: .lyric(20), nextFont: .system(size: 17),
+                                size: 20, currentRows: rows, nextRows: 2, glow: !(state.background?.wantsDarkText ?? false))
                 } else {
                     // On CarPlay the lock screen is a second copy nobody reads while driving, and iOS ended
                     // the activity ~1s after the lock screen lit up in 8 of 12 recent kills: draw only the
@@ -217,7 +209,7 @@ struct LyricsLockScreenView: View {
                     let near = LyricFit.split(Array(lines.prefix(5)), width: geo.size.width, font: LyricFit.font(20), rows: rows)
                     VStack(alignment: .leading, spacing: 8) {
                         ClockedText(lines: near, fallback: state.currentLine, style: style, wordFontSize: words,
-                                    glow: state.lite != true && !(state.background?.wantsDarkText ?? false))
+                                    glow: state.lite != true && !(state.background?.wantsDarkText ?? false), ink: state.ink, unsung: state.ink.opacity(0.4))
                             .font(.lyric(20))
                             .lineLimit(rows)
                         NextLine(lines: near, fallback: state.nextLine, style: style)
@@ -348,6 +340,9 @@ struct ClockedText: View {
     var revealFirst = true
     /// Held words glow (white): off on light backgrounds, where the text is black.
     var glow = true
+    /// The text colour, and Karaoke's unsung words (SlideColumn's pinned layer draws only the sung ones: clear).
+    var ink: Color = .primary
+    var unsung: Color = .primary.opacity(0.4)
 
     var body: some View {
         if lines.isEmpty {
@@ -393,14 +388,14 @@ struct ClockedText: View {
         if style == .karaoke {
             // One row: a left → right sweep can't follow text onto a second row (it lit both rows at
             // once). Callers cut lines to one row's worth (LyricFit, rows: 1) for karaoke.
-            let row = text.lineLimit(1)
+            let dim = text.foregroundStyle(unsung).lineLimit(1), lit = text.foregroundStyle(ink).lineLimit(1)
             let words = lines[i].words
             if let size = wordFontSize, let words {
                 let font = LyricFit.font(size)
                 let pieces = WordSweep.segments(words, text: lines[i].text, font: font)
                 let held = WordSweep.held(words, text: lines[i].text, font: font)
-                row.opacity(0.4)
-                    .overlay { row.mask { WordMask(at: lines[i].at, segments: pieces) } }
+                dim
+                    .overlay { lit.mask { WordMask(at: lines[i].at, segments: pieces) } }
                     .overlay {
                         // Held words glow while sung (Apple Music's swell can't be drawn here: only
                         // timers animate). The glow follows the sweep in, and wipes off when the word ends.
@@ -413,7 +408,7 @@ struct ClockedText: View {
                             ForEach(held.indices, id: \.self) { h in
                                 let w = held[h]
                                 let span = WordSweep.Segment(x0: w.x0, x1: w.x1 + 4 * g, t0: w.t0, t1: w.t1)
-                                row.mask {
+                                lit.mask { // white whatever colour is around it (it glowed grey, 2026-11-29)
                                     HStack(spacing: 0) {
                                         Color.clear.frame(width: max(w.x0 - 1, 0))
                                         Color.black.frame(width: max(w.x1 - w.x0 + 2, 1))
@@ -442,12 +437,68 @@ struct ClockedText: View {
                 let start = words?.first?.start ?? 0
                 let sung = words.map { $0.last!.end - start }
                     ?? (i + 1 < lines.count ? lines[i + 1].at.timeIntervalSince(lines[i].at) : 3)
-                row.opacity(0.4)
-                    .overlay { row.mask { Step(at: lines[i].at.addingTimeInterval(start), duration: max(sung, 0.2)) } }
+                dim
+                    .overlay { lit.mask { Step(at: lines[i].at.addingTimeInterval(start), duration: max(sung, 0.2)) } }
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         } else {
             text.frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+/// The pushed lines (the phone's slide; Karaoke 2 on CarPlay too), moving like the CarPlay Update Test card:
+/// plain rows keyed by line, so each push grows the next line up into the current spot, drops the old one out
+/// the top and brings the new next line in from below. Karaoke's sweep and glow are a separate layer pinned
+/// over the current spot, which never moves. iOS drew a moving view that held the sweep's timer masks all in
+/// the activity's colour (both lines flashed white after every slide, 2026-11-29), and a staying view with them
+/// didn't move at all; plain text does both properly (simulator frames).
+struct SlideColumn: View {
+    let state: LyricsActivityAttributes.ContentState
+    let width: CGFloat
+    let currentFont: Font, nextFont: Font
+    /// The current line's size: Karaoke sweeps at it, and the app cuts lines to fit it.
+    let size: CGFloat
+    let currentRows: Int, nextRows: Int
+    var showNext = true
+    var spacing: CGFloat = 8
+    let glow: Bool
+
+    var body: some View {
+        let style = state.transition?.lineStyle ?? .instant
+        let karaoke = style == .karaoke
+        let lines = state.lines ?? []
+        if let current = lines.first {
+            ZStack(alignment: .topLeading) {
+                VStack(alignment: .leading, spacing: spacing) {
+                    ForEach(Array(lines.prefix(showNext ? 2 : 1).enumerated()), id: \.element.key) { k, line in
+                        Text(line.text.isEmpty ? "♪ ♪ ♪" : line.text)
+                            .font(k == 0 ? currentFont : nextFont)
+                            // Karaoke's line waits in its unsung grey; the pinned layer lights its words.
+                            .opacity(k == 0 ? (karaoke ? 0.4 : 1) : NextLine.opacity)
+                            .lineLimit(k == 0 ? currentRows : nextRows)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .transition(.asymmetric(insertion: .move(edge: .bottom).combined(with: .opacity),
+                                                    removal: .move(edge: .top).combined(with: .opacity)))
+                    }
+                }
+                .animation(.smooth(duration: LyricsActivityAttributes.slideSeconds), value: current.key)
+                if karaoke {
+                    // Sung words in white over the grey row (and the glow), on iOS's clock. Its line changes
+                    // with each push but it stays put, so it neither moves nor flashes. A line wider than the
+                    // spot still cuts between its parts here.
+                    let parts = LyricFit.split([current], width: width, font: LyricFit.font(size), rows: 1)
+                    ClockedText(lines: parts, fallback: "", style: .karaoke, wordFontSize: size, revealFirst: false,
+                                glow: glow, ink: state.ink, unsung: .clear)
+                        .font(currentFont)
+                        .lineLimit(1)
+                        // Not before the line has slid into place: lit words sat above the grey line still coming
+                        // up (2026-11-29). The app sends each line half a slide early (`slideLead`), so it lands
+                        // about then. Tuned by eye in the simulator: 0.15 s still showed both layers, 0.225 s lit the
+                        // first word late (Akshat: "0.2 should be fine"). Words sung meanwhile light up together.
+                        .mask { Step(at: current.at.addingTimeInterval(0.2), duration: 0.005) }
+                }
+            }
         }
     }
 }
@@ -589,6 +640,7 @@ struct WordMask: View {
         }
     }
 }
+
 
 /// "Title — Artist" when it fits, else just the title, shrunk as a last resort, so the song name
 /// is never what gets cut. (A Live Activity can't scroll text: only system timers animate.)
