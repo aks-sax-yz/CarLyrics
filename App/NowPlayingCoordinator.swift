@@ -66,6 +66,15 @@ final class NowPlayingCoordinator: ObservableObject {
     @Published var carPlayProgress: Bool {
         didSet { UserDefaults.standard.set(carPlayProgress, forKey: Self.carPlayProgressKey) }
     }
+    /// Hide Lyrics While Driving: the lyrics give way to the song title while the car moves
+    /// (speed from location), and come back when it stops.
+    @Published var hideWhileDriving: Bool {
+        didSet {
+            UserDefaults.standard.set(hideWhileDriving, forKey: Self.hideWhileDrivingKey)
+            keepAlive.wantsSpeed = hideWhileDriving
+        }
+    }
+    @Published private(set) var hidingForDriving = false
     /// Average colour of the current Apple Music artwork; nil for other sources or no art.
     private var albumColor: LyricsActivityAttributes.RGB?
     @Published private(set) var track: NowPlayingTrack?
@@ -204,6 +213,7 @@ final class NowPlayingCoordinator: ObservableObject {
     private static let solidColorKey = "lyrics.solidColor"
     private static let transitionKey = "lyrics.transition"
     private static let carPlayProgressKey = "lyrics.carPlayProgress"
+    private static let hideWhileDrivingKey = "lyrics.hideWhileDriving"
     private static let tickGapsKey = "diagnostics.tickGaps"
     private static let carPlayKey = "diagnostics.carPlayConnected"
     private static let spotifyPollInterval: TimeInterval = 3
@@ -223,6 +233,7 @@ final class NowPlayingCoordinator: ObservableObject {
         lineTransition = UserDefaults.standard.string(forKey: Self.transitionKey)
             .flatMap(LyricsActivityAttributes.Transition.init(rawValue:)) ?? .instant
         carPlayProgress = UserDefaults.standard.object(forKey: Self.carPlayProgressKey) as? Bool ?? true
+        hideWhileDriving = UserDefaults.standard.bool(forKey: Self.hideWhileDrivingKey)
         engine.userOffsetMs = userOffsetMs
         if let data = UserDefaults.standard.data(forKey: Self.tickGapsKey),
            let stored = try? JSONDecoder().decode([TickGapEvent].self, from: data) {
@@ -240,6 +251,7 @@ final class NowPlayingCoordinator: ObservableObject {
 
     func start() {
         appleMusic.start()
+        keepAlive.wantsSpeed = hideWhileDriving
         keepAlive.start() // location keep-alive runs in every mode
         youTube.start()
         #if targetEnvironment(simulator)
@@ -487,6 +499,12 @@ final class NowPlayingCoordinator: ObservableObject {
         if keepAliveNow != keepAliveStatus {
             EventLog.log("keep-alive \(keepAliveNow)")
             keepAliveStatus = keepAliveNow
+        }
+        let hiding = hideWhileDriving && keepAlive.isDriving
+        if hiding != hidingForDriving {
+            EventLog.log("driving: lyrics \(hiding ? "hidden" : "back")")
+            hidingForDriving = hiding
+            publishWidgetFeed()
         }
         refreshActivityDiagnostics()
         heartbeatIfDue(now)
@@ -802,6 +820,13 @@ final class NowPlayingCoordinator: ObservableObject {
     // MARK: Sync + Live Activity
 
     private func updateSync(positionMs: Int, playback: PlaybackState) async {
+        if hidingForDriving {
+            if currentLineIndex != nil { currentLineIndex = nil }
+            let state = activityState(playback, positionMs: positionMs, current: Self.hiddenLine, next: nil)
+            await liveActivity.ensureActivity(songId: playback.track.identityKey, initial: state)
+            await liveActivity.update(state)
+            return
+        }
         guard let lyrics, lyrics.isSynced, !positionUnknown else {
             // No synced lyrics yet (still fetching) or none exist, or YouTube Music's position is unknown. Keep the ONE activity alive and
             // just retitle it to this song — don't end it. Ending + re-requesting can't restart a
@@ -1026,6 +1051,7 @@ final class NowPlayingCoordinator: ObservableObject {
         guard let track else { return .idle }
         var feed = WidgetFeed(title: track.title, artist: track.artist, background: activityBackground,
                               isPlaying: lastPlayback?.isPlaying == true)
+        if hidingForDriving { feed.currentLine = Self.hiddenLine; return feed }
         if let lyrics, lyrics.isSynced {
             if let start = songStartAnchor, !lineDates.isEmpty {
                 feed.lines = [.init(text: "", at: start)] + zip(lyrics.lines, lineDates).map { .init(text: $0.text, at: $1) }
@@ -1185,6 +1211,8 @@ final class NowPlayingCoordinator: ObservableObject {
         let idle = idleState
         Task { await liveActivity.update(idle); refreshActivityDiagnostics() }
     }
+
+    nonisolated static let hiddenLine = "Lyrics hidden while driving"
 
     private var idleState: LyricsActivityAttributes.ContentState {
         LyricsActivityAttributes.ContentState(

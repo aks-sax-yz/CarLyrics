@@ -55,6 +55,9 @@ struct ContentView: View {
             } description: {
                 Text("Play a song in Apple Music, Spotify or YouTube Music. Its lyrics appear here, on the Lock Screen and on CarPlay.")
             }
+        } else if coordinator.hidingForDriving {
+            ContentUnavailableView(NowPlayingCoordinator.hiddenLine, systemImage: "car",
+                                   description: Text("They come back when the car stops."))
         } else if let lyrics = coordinator.lyrics, !lyrics.isEmpty {
             LyricsList(lyrics: lyrics)
         } else if coordinator.status.hasPrefix("Fetching") {

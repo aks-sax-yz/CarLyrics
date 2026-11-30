@@ -55,6 +55,14 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    Toggle("Hide Lyrics While Driving", isOn: $coordinator.hideWhileDriving)
+                } header: {
+                    Text("Safety")
+                } footer: {
+                    Text("Uses your speed from location: lyrics give way to the song title above 15 km/h and come back when the car stops. Needs Precise Location, and uses a little more battery while on.")
+                }
+
+                Section {
                     ShortcutsLink()
                 } header: {
                     Text("Shortcuts")

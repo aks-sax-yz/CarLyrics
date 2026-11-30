@@ -26,6 +26,27 @@ final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
     private var running = false
     private(set) var lastLocationUpdate: Date?
     private(set) var lastError: String?
+    /// Driving, from GPS speed (Hide Lyrics While Driving). Only measured while `wantsSpeed`.
+    private(set) var isDriving = false
+    /// GPS while on (speed needs it, and a little more battery); the 3 km keep-alive otherwise.
+    var wantsSpeed = false {
+        didSet {
+            manager.desiredAccuracy = wantsSpeed ? kCLLocationAccuracyNearestTenMeters : kCLLocationAccuracyThreeKilometers
+            if !wantsSpeed { isDriving = false }
+        }
+    }
+
+    /// On above 15 km/h, off below 5 km/h (back at a red light); between keeps the last answer so
+    /// slow traffic doesn't flicker. No speed (-1: no GPS fix, or approximate location) keeps it too.
+    /// ponytail: speed thresholds only; add a hold time if stop-and-go still flickers on a drive.
+    nonisolated static let drivingOnSpeed: CLLocationSpeed = 15 / 3.6
+    nonisolated static let drivingOffSpeed: CLLocationSpeed = 5 / 3.6
+    nonisolated static func driving(was: Bool, speed: CLLocationSpeed) -> Bool {
+        guard speed >= 0 else { return was }
+        if speed > drivingOnSpeed { return true }
+        if speed < drivingOffSpeed { return false }
+        return was
+    }
 
     var authorizationStatus: CLAuthorizationStatus { manager.authorizationStatus }
     /// For the log: "Always" may be what lets a Shortcuts-launched (background) app restart this.
@@ -141,9 +162,12 @@ final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        let speed = locations.last?.speed ?? -1
         Task { @MainActor [weak self] in
-            self?.lastLocationUpdate = Date()
-            self?.lastError = nil
+            guard let self else { return }
+            lastLocationUpdate = Date()
+            lastError = nil
+            if wantsSpeed { isDriving = Self.driving(was: isDriving, speed: speed) }
         }
     }
 

@@ -49,8 +49,8 @@ targets:
         NSAppleMusicUsageDescription: Car Lyrics reads what's playing in the Music app to show synced lyrics.
         # Location isn't used for maps — a continuous low-accuracy fix is the one background grant
         # that survives CarPlay connect/disconnect, keeping the Live Activity loop advancing lines.
-        NSLocationWhenInUseUsageDescription: Keeps Car Lyrics running so lyrics keep advancing on CarPlay and the lock screen. Your location isn't recorded or shared.
-        NSLocationAlwaysAndWhenInUseUsageDescription: Keeps Car Lyrics running in the background so lyrics keep advancing on CarPlay and the lock screen. Your location isn't recorded or shared.
+        NSLocationWhenInUseUsageDescription: Keeps Car Lyrics running so lyrics keep advancing on CarPlay and the lock screen, and, if you turn on Hide Lyrics While Driving, tells when the car is moving. Your location isn't recorded or shared.
+        NSLocationAlwaysAndWhenInUseUsageDescription: Keeps Car Lyrics running in the background so lyrics keep advancing on CarPlay and the lock screen, and, if you turn on Hide Lyrics While Driving, tells when the car is moving. Your location isn't recorded or shared.
         NSSupportsLiveActivities: true
         NSSupportsLiveActivitiesFrequentUpdates: true
         # `location` is the background keep-alive (see BackgroundKeepAlive).
