@@ -70,15 +70,22 @@ public enum SpotifyDealer {
 
     // MARK: Base62 -> 32-char Hex GID
 
-    private static let base62Alphabet = Array("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+    private static let connectStateBody = Data(#"{"member_type":"CONNECT_STATE","device":{"device_info":{"capabilities":{"can_be_player":false,"hidden":true,"needs_full_player_state":true,"supports_gzip_pushes":false}}}}"#.utf8)
 
     /// Convert a 22-character Base62 Spotify ID (e.g. `0VtMV3IYHAu7fyZmqnGE99`) to its
     /// 32-character lowercase hex GID (e.g. `1e763423ad0e4862b20f9dbfdadc2cb7`).
     public static func gidHex(fromBase62 id: String) -> String? {
         guard !id.isEmpty else { return nil }
         var bytes = [UInt8](repeating: 0, count: 16)
-        for ch in id {
-            guard let digit = base62Alphabet.firstIndex(of: ch) else { return nil }
+        for u in id.utf8 {
+            let digit: Int
+            switch u {
+            case 48...57: digit = Int(u - 48)            // '0'...'9'
+            case 97...122: digit = Int(u - 97) + 10      // 'a'...'z'
+            case 65...90: digit = Int(u - 65) + 36       // 'A'...'Z'
+            default: return nil
+            }
             var carry = digit
             for i in stride(from: 15, through: 0, by: -1) {
                 let value = Int(bytes[i]) * 62 + carry
@@ -87,7 +94,13 @@ public enum SpotifyDealer {
             }
             if carry != 0 { return nil }
         }
-        return bytes.map { String(format: "%02x", $0) }.joined()
+        var hex: [UInt8] = []
+        hex.reserveCapacity(32)
+        for b in bytes {
+            hex.append(hexDigits[Int(b >> 4)])
+            hex.append(hexDigits[Int(b & 0x0F)])
+        }
+        return String(decoding: hex, as: UTF8.self)
     }
 
     // MARK: Endpoint Resolution
@@ -132,20 +145,7 @@ public enum SpotifyDealer {
         applyWebHeaders(&r, tokens: tokens)
         r.setValue(connectionID, forHTTPHeaderField: "x-spotify-connection-id")
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let body: [String: Any] = [
-            "member_type": "CONNECT_STATE",
-            "device": [
-                "device_info": [
-                    "capabilities": [
-                        "can_be_player": false,
-                        "hidden": true,
-                        "needs_full_player_state": true,
-                        "supports_gzip_pushes": false,
-                    ]
-                ]
-            ],
-        ]
-        r.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        r.httpBody = Self.connectStateBody
         return r
     }
 

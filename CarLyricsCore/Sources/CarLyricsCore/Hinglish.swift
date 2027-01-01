@@ -11,11 +11,13 @@ import Foundation
 enum Hinglish {
     static func romanize(_ text: String) -> String {
         var out = ""
+        out.reserveCapacity(text.utf8.count)
         var word: [Unicode.Scalar] = []
+        word.reserveCapacity(16)
         func flush() {
             guard !word.isEmpty else { return }
             out += romanizeWord(word)
-            word.removeAll()
+            word.removeAll(keepingCapacity: true)
         }
         // NFD splits nukta letters (क़ → क + ़), so one table covers both spellings.
         for scalar in text.decomposedStringWithCanonicalMapping.unicodeScalars {
@@ -30,7 +32,14 @@ enum Hinglish {
         return out
     }
 
-    private enum Vowel { case silent, schwa, aa, i, ii, u, uu, ri, e, ai, o, au }
+    private enum Vowel {
+        case silent, schwa, aa, i, ii, u, uu, ri, e, ai, o, au
+
+        @inline(__always) var isA: Bool { self == .schwa || self == .aa }
+        @inline(__always) var isI: Bool { self == .i || self == .ii }
+        @inline(__always) var isE: Bool { self == .e || self == .ai }
+        @inline(__always) var isAOrO: Bool { self == .schwa || self == .aa || self == .o || self == .au }
+    }
 
     private struct Syllable {
         var onset: [String] = []
@@ -46,6 +55,7 @@ enum Hinglish {
 
         // Parse into syllables: a consonant cluster (joined by viramas) plus one vowel.
         var syl: [Syllable] = []
+        syl.reserveCapacity(scalars.count)
         var lastBase: Unicode.Scalar?
         var joining = false
         for s in scalars {
@@ -80,9 +90,12 @@ enum Hinglish {
 
         // Schwa deletion. Word-final first, except after a conjunct ending in y/r/v ("satya").
         let n = syl.count
-        if n > 1, syl[n - 1].vowel == .schwa, !syl[n - 1].nasal,
-           !(syl[n - 1].onset.count > 1 && ["y", "r", "v"].contains(syl[n - 1].onset.last ?? "")) {
-            syl[n - 1].vowel = .silent
+        if n > 1, syl[n - 1].vowel == .schwa, !syl[n - 1].nasal {
+            let lastOnset = syl[n - 1].onset
+            let keepAfterSemivowel = lastOnset.count > 1 && (lastOnset.last == "y" || lastOnset.last == "r" || lastOnset.last == "v")
+            if !keepAfterSemivowel {
+                syl[n - 1].vowel = .silent
+            }
         }
         // Then V C _ C V, right to left, never making a 3-consonant cluster (a nasal counts).
         if n > 2 {
@@ -95,30 +108,40 @@ enum Hinglish {
         }
 
         var out = ""
+        out.reserveCapacity(n * 3)
         for i in syl.indices {
             let s = syl[i]
             let last = i == n - 1
             let next = last ? nil : syl[i + 1]
 
-            var onset = s.onset.enumerated().map { j, c -> String in
-                // व is "w" in clusters ("swaad"), between a-sounds ("awaaz", "jawaab"), and
-                // word-initially before a/aa/o ("wo", "wazan"); "v" otherwise ("kavi", "vishwaas").
-                if c == "v", j > 0
-                    || (i > 0 && [.schwa, .aa].contains(syl[i - 1].vowel) && !syl[i - 1].nasal && [.schwa, .aa].contains(s.vowel))
-                    || (i == 0 && s.onset.count == 1 && [.schwa, .aa, .o, .au].contains(s.vowel)) {
-                    return "w"
+            var onset = ""
+            if s.onset.isEmpty {
+                // A vowel straight after a/aa glides in with "y": गए "gaye", आए "aaye", गई "gayi"; not
+                // after u ("jue", "dhuen") or in ā+ई ("bhai").
+                if i > 0 {
+                    let prev = syl[i - 1].vowel
+                    if (s.vowel.isE && prev.isA) || (s.vowel.isI && prev == .schwa) { onset = "y" }
                 }
-                // छ is "chh" only word-initially ("chhota"); "peeche", "kuch" elsewhere.
-                if c == "chh", i > 0 || j > 0 { return "ch" }
-                return c
-            }.joined()
-            onset = onset.replacingOccurrences(of: "chch", with: "cch").replacingOccurrences(of: "jn", with: "gy")
-            // A vowel straight after a/aa glides in with "y": गए "gaye", आए "aaye", गई "gayi"; not
-            // after u ("jue", "dhuen") or in ā+ई ("bhai").
-            if s.onset.isEmpty, i > 0 {
-                let prev = syl[i - 1].vowel
-                if [.e, .ai].contains(s.vowel), [.schwa, .aa].contains(prev) { onset = "y" }
-                if [.i, .ii].contains(s.vowel), prev == .schwa { onset = "y" }
+            } else {
+                for j in s.onset.indices {
+                    let c = s.onset[j]
+                    // व is "w" in clusters ("swaad"), between a-sounds ("awaaz", "jawaab"), and
+                    // word-initially before a/aa/o ("wo", "wazan"); "v" otherwise ("kavi", "vishwaas").
+                    if c == "v", j > 0
+                        || (i > 0 && syl[i - 1].vowel.isA && !syl[i - 1].nasal && s.vowel.isA)
+                        || (i == 0 && s.onset.count == 1 && s.vowel.isAOrO) {
+                        onset += "w"
+                    } else if c == "chh", i > 0 || j > 0 {
+                        // छ is "chh" only word-initially ("chhota"); "peeche", "kuch" elsewhere.
+                        onset += "ch"
+                    } else {
+                        onset += c
+                    }
+                }
+                if s.onset.count > 1 {
+                    if onset.contains("chch") { onset = onset.replacingOccurrences(of: "chch", with: "cch") }
+                    if onset.contains("jn") { onset = onset.replacingOccurrences(of: "jn", with: "gy") }
+                }
             }
 
             let vowel: String
@@ -126,27 +149,30 @@ enum Hinglish {
             case .silent: vowel = ""
             case .schwa:
                 // "rahti" → "rehti": a schwa before an h that lost its own vowel reads as "e".
-                vowel = next?.onset == ["h"] && next?.vowel == Vowel.silent && i + 2 < n ? "e" : "a"
+                let nextIsSilentH = next.map { $0.onset.count == 1 && $0.onset[0] == "h" && $0.vowel == .silent } ?? false
+                vowel = nextIsSilentH && i + 2 < n ? "e" : "a"
             case .aa:
-                if let next, next.onset.isEmpty, [.i, .ii].contains(next.vowel) { vowel = "a" } // भाई "bhai"
-                else { vowel = !last || (s.nasal && n == 1) ? "aa" : "a" }            // "baat", "tha", "haan"
+                if let next, next.onset.isEmpty, next.vowel.isI { vowel = "a" } // भाई "bhai"
+                else { vowel = !last || (s.nasal && n == 1) ? "aa" : "a" }      // "baat", "tha", "haan"
             case .i: vowel = "i"
-            case .ii: vowel = last ? "i" : "ee"                                       // "jeena", "nahi"
+            case .ii: vowel = last ? "i" : "ee"                                     // "jeena", "nahi"
             case .u: vowel = "u"
-            case .uu: vowel = last && !s.nasal ? "u" : "oo"                           // "poocha", "tu", "hoon"
+            case .uu: vowel = last && !s.nasal ? "u" : "oo"                         // "poocha", "tu", "hoon"
             case .ri: vowel = "ri"
-            case .e: vowel = last && s.nasal && !s.onset.isEmpty ? "ei" : "e"         // में "mein", धुएँ "dhuen"
+            case .e: vowel = last && s.nasal && !s.onset.isEmpty ? "ei" : "e"       // में "mein", धुएँ "dhuen"
             case .ai: vowel = "ai"
             case .o: vowel = "o"
             case .au: vowel = "au"
             }
 
-            var nasal = ""
+            out += onset
+            out += vowel
             if s.nasal {
-                let labial = next?.onset.first.map { ["p", "b", "bh", "m"].contains($0) } ?? false
-                nasal = labial ? "m" : "n" // "sambhaal", "rang"
+                let firstNext = next?.onset.first
+                let labial = firstNext == "p" || firstNext == "b" || firstNext == "bh" || firstNext == "m"
+                out += labial ? "m" : "n" // "sambhaal", "rang"
             }
-            out += onset + vowel + nasal + (s.visarga ? "h" : "")
+            if s.visarga { out += "h" }
         }
         return out
     }

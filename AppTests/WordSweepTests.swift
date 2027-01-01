@@ -29,6 +29,14 @@ final class WordSweepTests: XCTestCase {
         var words = even(text)
         words[4].end = words[4].start + 2.5 // "love" held
         XCTAssertEqual(WordSweep.segments(words, text: text, font: font).count, 2)
+        // Single-pass layout matches segments() + held() and skips held when includeHeld is false.
+        let full = WordSweep.layout(words, text: text, font: font, includeHeld: true)
+        XCTAssertEqual(full.segments, WordSweep.segments(words, text: text, font: font))
+        XCTAssertEqual(full.held, WordSweep.held(words, text: text, font: font))
+        XCTAssertEqual(full.held.count, 1)
+        let lite = WordSweep.layout(words, text: text, font: font, includeHeld: false)
+        XCTAssertEqual(lite.segments, full.segments)
+        XCTAssertTrue(lite.held.isEmpty)
 
         var gapped = even(text)
         for k in 2..<gapped.count { gapped[k].start += 0.5; gapped[k].end += 0.5 } // pause after "I"

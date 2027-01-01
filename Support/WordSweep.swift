@@ -44,26 +44,47 @@ enum WordSweep {
 
     /// Each word's place and time in the row: `text` is the words joined by spaces, measured in `font`.
     static func spans(_ words: [Word], text: String, font: UIFont) -> [Segment] {
-        let chars = Array(text)
+        let attrs: [NSAttributedString.Key: Any] = [.font: font]
         var out: [Segment] = []
-        var at = 0
+        out.reserveCapacity(words.count)
+        var startIdx = text.startIndex
         for w in words {
-            let end = min(at + w.chars, chars.count)
-            out.append(Segment(x0: width(chars[..<min(at, chars.count)], font), x1: width(chars[..<end], font), t0: w.start, t1: w.end))
-            at = end + 1
+            let x0: CGFloat = startIdx == text.startIndex ? 0
+                : (String(text[..<startIdx]) as NSString).size(withAttributes: attrs).width
+            let endIdx = text.index(startIdx, offsetBy: w.chars, limitedBy: text.endIndex) ?? text.endIndex
+            let x1: CGFloat = endIdx == text.startIndex ? 0
+                : (String(text[..<endIdx]) as NSString).size(withAttributes: attrs).width
+            out.append(Segment(x0: x0, x1: x1, t0: w.start, t1: w.end))
+            startIdx = endIdx < text.endIndex ? text.index(after: endIdx) : text.endIndex
         }
         return out
     }
 
     /// Held words (sung 1s+, 2–7 letters): they get Apple Music's glow (the swell can't be drawn here).
     static func held(_ words: [Word], text: String, font: UIFont) -> [Segment] {
-        zip(words, spans(words, text: text, font: font)).filter { w, _ in w.end - w.start >= 1 && (2...7).contains(w.chars) }.map(\.1)
+        held(words, spans: spans(words, text: text, font: font))
+    }
+
+    /// Compute both sweep segments and (optionally) held-word segments in a single text-measurement pass.
+    static func layout(_ words: [Word], text: String, font: UIFont, includeHeld: Bool) -> (segments: [Segment], held: [Segment]) {
+        guard !words.isEmpty else { return ([], []) }
+        let wordSpans = spans(words, text: text, font: font)
+        return (segments(from: wordSpans), includeHeld ? held(words, spans: wordSpans) : [])
     }
 
     /// The pieces for one row: `text` is the words joined by spaces, measured in `font`.
     static func segments(_ words: [Word], text: String, font: UIFont) -> [Segment] {
         guard !words.isEmpty else { return [] }
-        let spans = spans(words, text: text, font: font).map { (x0: $0.x0, x1: $0.x1, t0: $0.t0, t1: $0.t1) }
+        return segments(from: spans(words, text: text, font: font))
+    }
+
+    private static func held(_ words: [Word], spans: [Segment]) -> [Segment] {
+        zip(words, spans).compactMap { w, seg in
+            w.end - w.start >= 1 && (2...7).contains(w.chars) ? seg : nil
+        }
+    }
+
+    private static func segments(from spans: [Segment]) -> [Segment] {
         // Greedy: extend the current piece while every word stays on its straight line.
         var groups: [[Int]] = []
         for k in spans.indices {
@@ -83,14 +104,10 @@ enum WordSweep {
     }
 
     /// The worst time error (s) of the words' edges against one straight sweep over all of them.
-    private static func error(_ g: [Int], _ s: [(x0: CGFloat, x1: CGFloat, t0: Double, t1: Double)]) -> Double {
+    private static func error(_ g: [Int], _ s: [Segment]) -> Double {
         let (x0, x1, t0, t1) = (s[g.first!].x0, s[g.last!].x1, s[g.first!].t0, s[g.last!].t1)
         guard x1 > x0 else { return 0 }
         let time = { (x: CGFloat) in t0 + Double((x - x0) / (x1 - x0)) * (t1 - t0) }
         return g.map { max(abs(time(s[$0].x0) - s[$0].t0), abs(time(s[$0].x1) - s[$0].t1)) }.max() ?? 0
-    }
-
-    private static func width(_ chars: ArraySlice<Character>, _ font: UIFont) -> CGFloat {
-        (String(chars) as NSString).size(withAttributes: [.font: font]).width
     }
 }

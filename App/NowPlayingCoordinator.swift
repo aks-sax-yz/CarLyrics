@@ -1,5 +1,6 @@
 import Foundation
 import CoreImage
+import ImageIO
 import os
 import notify
 import AVFAudio
@@ -38,6 +39,7 @@ final class NowPlayingCoordinator: ObservableObject {
         didSet {
             guard oldValue != sourceMode else { return }
             EventLog.log("mode \(sourceMode.rawValue)")
+            wakeLoop()
         }
     }
     /// What the widget draws behind the lyrics.
@@ -54,17 +56,29 @@ final class NowPlayingCoordinator: ObservableObject {
     }
 
     @Published var lyricsBackground: LyricsBackground {
-        didSet { UserDefaults.standard.set(lyricsBackground.rawValue, forKey: Self.backgroundKey) }
+        didSet {
+            UserDefaults.standard.set(lyricsBackground.rawValue, forKey: Self.backgroundKey)
+            wakeLoop()
+        }
     }
     @Published var solidColor: LyricsActivityAttributes.RGB {
-        didSet { UserDefaults.standard.set([solidColor.r, solidColor.g, solidColor.b], forKey: Self.solidColorKey) }
+        didSet {
+            UserDefaults.standard.set([solidColor.r, solidColor.g, solidColor.b], forKey: Self.solidColorKey)
+            wakeLoop()
+        }
     }
     @Published var lineTransition: LyricsActivityAttributes.Transition {
-        didSet { UserDefaults.standard.set(lineTransition.rawValue, forKey: Self.transitionKey) }
+        didSet {
+            UserDefaults.standard.set(lineTransition.rawValue, forKey: Self.transitionKey)
+            wakeLoop()
+        }
     }
     /// The progress bar in the CarPlay Live Activity; off gives the lyrics their full size.
     @Published var carPlayProgress: Bool {
-        didSet { UserDefaults.standard.set(carPlayProgress, forKey: Self.carPlayProgressKey) }
+        didSet {
+            UserDefaults.standard.set(carPlayProgress, forKey: Self.carPlayProgressKey)
+            wakeLoop()
+        }
     }
     /// Only show the Live Activity / Dynamic Island widget (and run background location keep-alive)
     /// while CarPlay is connected.
@@ -74,7 +88,13 @@ final class NowPlayingCoordinator: ObservableObject {
             syncKeepAlive()
             if !allowsLiveActivity {
                 Task { await liveActivity.endAll(); refreshActivityDiagnostics() }
+                if Self.shouldPauseForBackground(isInBackground: wasInBackground, allowsLiveActivity: false) {
+                    pauseForBackground()
+                }
+            } else if loopTask == nil, !stoppedByIntent {
+                start()
             }
+            wakeLoop()
         }
     }
     /// Hide Lyrics While Driving: the lyrics give way to the song title while the car moves
@@ -83,6 +103,7 @@ final class NowPlayingCoordinator: ObservableObject {
         didSet {
             UserDefaults.standard.set(hideWhileDriving, forKey: Self.hideWhileDrivingKey)
             keepAlive.wantsSpeed = hideWhileDriving
+            wakeLoop()
         }
     }
     @Published private(set) var hidingForDriving = false
@@ -149,6 +170,7 @@ final class NowPlayingCoordinator: ObservableObject {
     func setOffsetForCurrentSong(_ ms: Int) {
         userOffsetMs = ms
         refreshLineDates() // the highlight moves now, not on the next tick
+        wakeLoop()
         guard let key = track?.identityKey else { return }
         songOffsets[key] = ms
         currentSongHasOwnOffset = true
@@ -162,6 +184,7 @@ final class NowPlayingCoordinator: ObservableObject {
         if !currentSongHasOwnOffset {
             userOffsetMs = ms
             refreshLineDates()
+            wakeLoop()
         }
     }
 
@@ -173,6 +196,7 @@ final class NowPlayingCoordinator: ObservableObject {
         UserDefaults.standard.set(songOffsets, forKey: Self.songOffsetsKey)
         userOffsetMs = defaultOffsetMs
         refreshLineDates()
+        wakeLoop()
     }
 
     let appleMusic = AppleMusicSource()
@@ -187,36 +211,90 @@ final class NowPlayingCoordinator: ObservableObject {
     private let lrclib = LRCLibClient()
     private let store: LyricsStore = {
         let store = LyricsStore.caches()
-        store.pruneExpired() // lyrics not played for 30 days
+        Task.detached(priority: .utility) { store.pruneExpired() } // off launch critical path
         return store
     }()
     private let liveActivity = LiveActivityController()
     private var engine = SyncEngine()
+
+    private static let jsonEncoder = JSONEncoder()
+    private static let jsonDecoder = JSONDecoder()
+
+    private final class CachedArtwork: @unchecked Sendable {
+        let artwork: UIImage
+        let backdrop: UIImage?
+        let albumColor: LyricsActivityAttributes.RGB?
+        let activityJPEG: Data?
+        init(artwork: UIImage, backdrop: UIImage?, albumColor: LyricsActivityAttributes.RGB?, activityJPEG: Data?) {
+            self.artwork = artwork
+            self.backdrop = backdrop
+            self.albumColor = albumColor
+            self.activityJPEG = activityJPEG
+        }
+    }
+
+    private let artworkCache: NSCache<NSString, CachedArtwork> = {
+        let cache = NSCache<NSString, CachedArtwork>()
+        cache.countLimit = 12
+        cache.totalCostLimit = 6 * 1024 * 1024
+        return cache
+    }()
+    private var artworkTask: Task<Void, Never>?
 
     private var lastPlayback: PlaybackState?
     /// Consecutive ticks with nothing playing. Debounces `clear()` so a 1-2s track-change gap
     /// (Apple Music briefly reports no item between songs) doesn't tear down the Live Activity.
     private var missCount = 0
     /// When Apple Music or Spotify last said it was playing, kept across launches (see `resolvePlayback`).
-    private var knownSourcePlayedAt = UserDefaults.standard.object(forKey: "auto.knownSourcePlayedAt") as? Date ?? .distantPast {
-        didSet { UserDefaults.standard.set(knownSourcePlayedAt, forKey: "auto.knownSourcePlayedAt") }
-    }
+    /// In-memory value is exact; UserDefaults writes are throttled to once per 30s (plus flush on background/stop).
+    private var knownSourcePlayedAt: Date
+    private var lastPersistedKnownSourceAt: Date
     private var spotifyAnchor: PlaybackState?
     private var lastSpotifyPlaying = false
     private var spotifyStarts: [Date] = []
     private var spotifyStartsTrack: String?
     private var loopTask: Task<Void, Never>?
     private var loopSleepTask: Task<Void, Never>?
+    private var expectedTickDelay: TimeInterval = 1
     private var observingRoutes = false
     private var lyricsFetchToken = UUID()
+    private var lyricsRevision: UInt64 = 0
     /// Set after a network/HTTP failure so the current song's lyrics are retried, not given up on.
     private var lyricsRetryAt: Date?
     private var wasInBackground = false
+    private var stoppedByIntent = false
     /// Grace window after `StartLyricsIntent` runs so CarPlay's `.carAudio` route has time to settle.
     private var intentGraceUntil = Date.distantPast
     private var lastHeartbeat = Date.distantPast
     private var songStartAnchor: Date?
     private var anchorTrack: NowPlayingTrack?
+    private var isAtmosLikely = false
+    private var lastUntrimmedActivityState: LyricsActivityAttributes.ContentState?
+    private var lastTrimmedActivityState: (state: LyricsActivityAttributes.ContentState, bytes: Int)?
+
+    private struct LineDatesKey: Equatable {
+        let songStart: Date?
+        let lyricsRevision: UInt64
+        let totalShiftMs: Int
+        let isPlaying: Bool
+        let positionUnknown: Bool
+    }
+    private var lastLineDatesKey: LineDatesKey?
+
+    private struct WidgetFeedKey: Equatable {
+        let trackKey: String?
+        let title: String?
+        let artist: String?
+        let background: LyricsActivityAttributes.RGB?
+        let isPlaying: Bool
+        let hidingForDriving: Bool
+        let isSynced: Bool
+        let songStart: Date?
+        let lyricsRevision: UInt64
+        let totalShiftMs: Int
+        let pausedLineIndex: Int?
+    }
+    private var lastWidgetFeedKey: WidgetFeedKey?
 
     private static let offsetKey = "sync.userOffsetMs"
     private static let songOffsetsKey = "sync.songOffsetsMs"
@@ -228,10 +306,12 @@ final class NowPlayingCoordinator: ObservableObject {
     private static let hideWhileDrivingKey = "lyrics.hideWhileDriving"
     private static let tickGapsKey = "diagnostics.tickGaps"
     private static let carPlayKey = "diagnostics.carPlayConnected"
+    private static let knownSourcePlayedAtKey = "auto.knownSourcePlayedAt"
     private static let significantTickGap: TimeInterval = 3
     private static let maxStoredTickGaps = 8
     private static let lyricsRetryDelay: TimeInterval = 15
     private static let heartbeatInterval: TimeInterval = 30
+    private static let knownSourcePersistInterval: TimeInterval = 30
 
     init() {
         defaultOffsetMs = UserDefaults.standard.integer(forKey: Self.offsetKey)
@@ -246,15 +326,21 @@ final class NowPlayingCoordinator: ObservableObject {
         carPlayProgress = UserDefaults.standard.object(forKey: Self.carPlayProgressKey) as? Bool ?? true
         carPlayOnly = UserDefaults.standard.object(forKey: Self.carPlayOnlyKey) as? Bool ?? true
         hideWhileDriving = UserDefaults.standard.bool(forKey: Self.hideWhileDrivingKey)
+        let savedKnownSource = UserDefaults.standard.object(forKey: Self.knownSourcePlayedAtKey) as? Date ?? .distantPast
+        knownSourcePlayedAt = savedKnownSource
+        lastPersistedKnownSourceAt = savedKnownSource
         engine.userOffsetMs = userOffsetMs
         if let data = UserDefaults.standard.data(forKey: Self.tickGapsKey),
-           let stored = try? JSONDecoder().decode([TickGapEvent].self, from: data) {
+           let stored = try? Self.jsonDecoder.decode([TickGapEvent].self, from: data) {
             tickGapEvents = stored
             maxTickGap = stored.map(\.gap).max() ?? 0
         }
         isCarPlayConnected = Self.currentRouteHasCarPlay
+        isAtmosLikely = Self.atmosLikely
         liveActivity.onEndedBySystem = { [weak self] in self?.activityEndedBySystem() }
         spotify.onPlaybackChanged = { [weak self] in self?.wakeLoop() }
+        appleMusic.onPlaybackChanged = { [weak self] in self?.wakeLoop() }
+        youTube.onSignal = { [weak self] in self?.wakeLoop() }
         UserDefaults.standard.set(isCarPlayConnected, forKey: Self.carPlayKey)
         refreshActivityDiagnostics()
         #if targetEnvironment(simulator)
@@ -263,6 +349,7 @@ final class NowPlayingCoordinator: ObservableObject {
     }
 
     func start() {
+        stoppedByIntent = false
         appleMusic.start()
         spotify.start()
         youTube.start()
@@ -295,8 +382,10 @@ final class NowPlayingCoordinator: ObservableObject {
             // or iOS keeps its Dynamic Island location pill (which reopens the app) after it's gone.
             _ = center.addObserver(forName: UIApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
+                    self?.flushKnownSourcePlayedAt()
                     self?.keepAlive.stop()
                     self?.spotify.stop()
+                    EventLog.flush()
                 }
             }
             // Screen off/on, to test whether freezes start when the display goes fully dark
@@ -318,15 +407,38 @@ final class NowPlayingCoordinator: ObservableObject {
                 MainActor.assumeIsolated { self?.handleCarPlayRouteChange() }
             }
         }
+        expectedTickDelay = 1
+        lastTickWallClock = nil
         loopTask = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.tick()
-                let delay = self?.nextTickDelay ?? 1
+                guard !Task.isCancelled, let self, self.loopTask != nil else { break }
+                let delay = self.nextTickDelay
+                self.expectedTickDelay = delay
                 let sleeper = Task<Void, Never> { _ = try? await Task.sleep(for: .seconds(delay)) }
-                self?.loopSleepTask = sleeper
+                self.loopSleepTask = sleeper
                 await sleeper.value
-                if self?.loopSleepTask == sleeper { self?.loopSleepTask = nil }
+                if self.loopSleepTask == sleeper { self.loopSleepTask = nil }
             }
+        }
+    }
+
+    /// Cleanly suspend the tick loop and Spotify's Dealer WebSocket while backgrounded off CarPlay
+    /// (zero wakeups, zero socket pings, zero battery drain). Resumes immediately on `.active`,
+    /// CarPlay connect, `carPlayOnly = false`, or `startFromIntent()`.
+    private func pauseForBackground() {
+        flushKnownSourcePlayedAt()
+        let wasActive = loopTask != nil
+        loopSleepTask?.cancel()
+        loopSleepTask = nil
+        loopTask?.cancel()
+        loopTask = nil
+        lastTickWallClock = nil
+        artworkTask?.cancel()
+        artworkTask = nil
+        spotify.pauseRealtime()
+        if wasActive {
+            EventLog.log("background idle: paused tick loop + spotify realtime")
         }
     }
 
@@ -343,6 +455,7 @@ final class NowPlayingCoordinator: ObservableObject {
         // CarPlay Connects automations can fire a beat before AVAudioSession reports `.carAudio`.
         intentGraceUntil = Date().addingTimeInterval(15)
         start()
+        wakeLoop()
         await liveActivity.ensureActivity(songId: track?.identityKey ?? "idle", initial: idleState)
         refreshActivityDiagnostics()
     }
@@ -382,6 +495,7 @@ final class NowPlayingCoordinator: ObservableObject {
         }
         songStartAnchor = now.addingTimeInterval(-Double(positionMs) / 1000) // highlight jumps now
         refreshLineDates()
+        wakeLoop()
         EventLog.log("seek to line \(index + 1) by tap [\(source.rawValue)]")
     }
 
@@ -392,6 +506,7 @@ final class NowPlayingCoordinator: ObservableObject {
         let am = appleMusic.sampleNow().map { "\($0.isPlaying ? "playing" : "paused")@\($0.positionMs / 1000)s" } ?? "none"
         let line = currentLineIndex.map { "\($0 + 1)/\(lyrics?.lines.count ?? 0)" } ?? "-"
         EventLog.log("FREEZE REPORTED state=\(Self.appState) song=\"\(track?.title ?? "-")\" line=\(line) act=[\(liveActivity.healthSummary)] lastPush=\(liveActivity.lastUpdateAttempt.map { "\(Int(Date().timeIntervalSince($0)))s ago" } ?? "never") am=\(am) other=\(session.isOtherAudioPlaying) carplay=\(isCarPlayConnected) loop=\(loopTask != nil) keepalive=\(keepAliveStatus) mem=\(os_proc_available_memory() / 1_048_576)MBfree thermal=\(ProcessInfo.processInfo.thermalState.rawValue)")
+        EventLog.flush()
     }
 
     private static var appState: String {
@@ -408,19 +523,31 @@ final class NowPlayingCoordinator: ObservableObject {
     /// (or the Start intent) brings it all back via `start()`.
     func stopFromIntent() async {
         EventLog.log("intent: stop lyrics")
+        stoppedByIntent = true
+        flushKnownSourcePlayedAt()
         spotify.stop()
         youTube.stopped()
+        artworkTask?.cancel()
+        artworkTask = nil
         loopSleepTask?.cancel()
         loopSleepTask = nil
         loopTask?.cancel()
         loopTask = nil
+        lastTickWallClock = nil
         keepAlive.stop()
         await liveActivity.endAll()
         lastPlayback = nil
         track = nil
         artwork = nil
         artworkBackdrop = nil
+        albumColor = nil
+        artFile = nil
         lyrics = nil
+        lyricsRevision &+= 1
+        lastLineDatesKey = nil
+        lastWidgetFeedKey = nil
+        lastUntrimmedActivityState = nil
+        lastTrimmedActivityState = nil
         currentLineIndex = nil
         lineDates = []
         status = "Stopped"
@@ -442,6 +569,7 @@ final class NowPlayingCoordinator: ObservableObject {
         updateTestUntil = updateTestStart.addingTimeInterval(60)
         updateTestLast = -1
         EventLog.log("update test: start carplay=\(isCarPlayConnected)")
+        wakeLoop()
     }
 
     /// One step of the update test; true while it runs.
@@ -460,8 +588,9 @@ final class NowPlayingCoordinator: ObservableObject {
         state.test = n
         state.songStart = updateTestStart
         state.pausedPositionMs = Int(now.timeIntervalSince(updateTestStart) * 1000) // the card's "sent" time
-        await liveActivity.ensureActivity(songId: track?.identityKey ?? "idle", initial: state)
-        await liveActivity.update(state)
+        let ensured = await liveActivity.ensureActivity(songId: track?.identityKey ?? "idle", initial: state)
+        let pushed = await liveActivity.update(state)
+        if ensured || pushed { refreshActivityDiagnostics() }
         EventLog.log("update test: #\(n) pushed")
         return true
     }
@@ -473,20 +602,25 @@ final class NowPlayingCoordinator: ObservableObject {
         EventLog.log("phase \(phase)")
         switch phase {
         case .active:
-            start() // idempotent; restarts the loop after a Stop Car Lyrics run
+            wasInBackground = false
+            start() // idempotent; restarts the loop & Spotify realtime after Stop Car Lyrics or off-CarPlay background
             spotify.appBecameActive()
             syncKeepAlive()
             keepAlive.appBecameActive()
+            wakeLoop()
             if allowsLiveActivity {
                 Task { await liveActivity.restart(); refreshActivityDiagnostics() }
             } else {
                 Task { await liveActivity.endAll(); refreshActivityDiagnostics() }
             }
-            wasInBackground = false
         case .background:
             wasInBackground = true
+            flushKnownSourcePlayedAt()
             syncKeepAlive()
             liveActivity.appEnteredBackground()
+            if Self.shouldPauseForBackground(isInBackground: true, allowsLiveActivity: allowsLiveActivity) {
+                pauseForBackground()
+            }
         default:
             break
         }
@@ -498,6 +632,10 @@ final class NowPlayingCoordinator: ObservableObject {
 
     nonisolated static func shouldShowLiveActivity(carPlayOnly: Bool, isCarPlayConnected: Bool, inIntentGrace: Bool = false) -> Bool {
         !carPlayOnly || isCarPlayConnected || inIntentGrace
+    }
+
+    nonisolated static func shouldPauseForBackground(isInBackground: Bool, allowsLiveActivity: Bool) -> Bool {
+        isInBackground && !allowsLiveActivity
     }
 
     private var allowsLiveActivity: Bool {
@@ -514,23 +652,32 @@ final class NowPlayingCoordinator: ObservableObject {
 
     private func handleCarPlayRouteChange() {
         let connected = Self.currentRouteHasCarPlay
+        let atmos = Self.atmosLikely
+        let atmosChanged = atmos != isAtmosLikely
+        isAtmosLikely = atmos
         let shouldEnd = Self.shouldEndActivity(
             wasCarPlayConnected: isCarPlayConnected,
             isCarPlayConnected: connected
         )
-        if connected != isCarPlayConnected {
+        let changed = connected != isCarPlayConnected
+        if changed {
             EventLog.log("carplay \(connected ? "connected" : "disconnected")")
-            wakeLoop()
+            UserDefaults.standard.set(connected, forKey: Self.carPlayKey)
         }
         if !connected { wordsOff = false } // the safety net lasts one drive
-        if let storedLyrics, let track { setLyrics(storedLyrics, for: track) } // speaker ↔ car: Atmos or stereo
+        if (changed || atmosChanged), let storedLyrics, let track { setLyrics(storedLyrics, for: track) } // speaker ↔ car: Atmos or stereo
         if shouldEnd { intentGraceUntil = .distantPast }
         isCarPlayConnected = connected
-        UserDefaults.standard.set(connected, forKey: Self.carPlayKey)
         syncKeepAlive()
         if shouldEnd || !allowsLiveActivity {
             Task { await liveActivity.endAll(); refreshActivityDiagnostics() }
+            if Self.shouldPauseForBackground(isInBackground: wasInBackground, allowsLiveActivity: allowsLiveActivity) {
+                pauseForBackground()
+            }
+        } else if loopTask == nil, !stoppedByIntent {
+            start()
         }
+        if changed { wakeLoop() }
     }
 
     private func syncKeepAlive() {
@@ -552,11 +699,19 @@ final class NowPlayingCoordinator: ObservableObject {
         let now = Date()
         if let last = lastTickWallClock {
             let gap = now.timeIntervalSince(last)
-            if gap > maxTickGap { maxTickGap = gap }
-            if gap > Self.significantTickGap { recordTickGap(gap, at: now) }
+            // Account for intentional adaptive idle/paused sleep so only real suspensions register.
+            let unexpectedGap = max(0, gap - max(0, expectedTickDelay - 1))
+            if unexpectedGap > maxTickGap { maxTickGap = unexpectedGap }
+            if unexpectedGap > Self.significantTickGap { recordTickGap(unexpectedGap, at: now) }
         }
         lastTickWallClock = now
         if keepAlive.isRunning != allowsLiveActivity { syncKeepAlive() }
+        if Self.shouldPauseForBackground(isInBackground: wasInBackground, allowsLiveActivity: allowsLiveActivity) {
+            await liveActivity.endAll()
+            refreshActivityDiagnostics()
+            pauseForBackground()
+            return
+        }
         let keepAliveNow = keepAlive.status
         if keepAliveNow != keepAliveStatus {
             EventLog.log("keep-alive \(keepAliveNow)")
@@ -568,7 +723,6 @@ final class NowPlayingCoordinator: ObservableObject {
             hidingForDriving = hiding
             publishWidgetFeed()
         }
-        refreshActivityDiagnostics()
         heartbeatIfDue(now)
         if await updateTestTick(now) { return } // the lyrics wait while the update test runs
 
@@ -584,14 +738,7 @@ final class NowPlayingCoordinator: ObservableObject {
             track = playback.track
             currentSongHasOwnOffset = songOffsets[playback.track.identityKey] != nil
             userOffsetMs = songOffsets[playback.track.identityKey] ?? defaultOffsetMs
-            albumColor = playback.track.source == .appleMusic ? appleMusic.artworkColor() : nil
-            if playback.track.artworkURL != nil { loadArtwork(for: playback.track) }
-            artwork = playback.track.source == .appleMusic ? appleMusic.artworkImage() : nil
-            artworkBackdrop = Self.backdrop(from: artwork)
-            #if targetEnvironment(simulator)
-            if sourceMode == .demo { artwork = DemoSource.artwork; artworkBackdrop = Self.backdrop(from: artwork) }
-            #endif
-            saveActivityArt(artworkBackdrop)
+            prepareArtwork(for: playback.track)
             EventLog.log("song \"\(playback.track.title)\" — \(playback.track.artist) [\(playback.track.source.rawValue)]")
             loadLyrics(for: playback.track) // non-blocking: fetch runs async, loop keeps ticking
         } else if let retryAt = lyricsRetryAt, now >= retryAt {
@@ -606,6 +753,20 @@ final class NowPlayingCoordinator: ObservableObject {
 
         let posNow = playback.extrapolatedPositionMs(now: Date())
         await updateSync(positionMs: posNow, playback: playback)
+    }
+
+    private func markKnownSourcePlayed(at now: Date = Date()) {
+        knownSourcePlayedAt = now
+        if now.timeIntervalSince(lastPersistedKnownSourceAt) >= Self.knownSourcePersistInterval {
+            lastPersistedKnownSourceAt = now
+            UserDefaults.standard.set(now, forKey: Self.knownSourcePlayedAtKey)
+        }
+    }
+
+    private func flushKnownSourcePlayedAt() {
+        guard knownSourcePlayedAt != lastPersistedKnownSourceAt else { return }
+        lastPersistedKnownSourceAt = knownSourcePlayedAt
+        UserDefaults.standard.set(knownSourcePlayedAt, forKey: Self.knownSourcePlayedAtKey)
     }
 
     /// YouTube Music is only "other audio" plus its history's newest song, and on 2026-11-27 iOS reported
@@ -631,9 +792,9 @@ final class NowPlayingCoordinator: ObservableObject {
             // Whatever is playing: Apple Music (a cheap local read), Spotify, then YouTube Music, which
             // is only looked at when neither plays (it can't tell apps apart). Paused: the last one.
             // Only one of them plays at a time, so Apple Music or Spotify playing means YouTube Music stopped.
-            if let am = appleMusic.sampleNow(), am.isPlaying { knownSourcePlayedAt = Date(); youTube.otherPlaying(); return am }
+            if let am = appleMusic.sampleNow(), am.isPlaying { markKnownSourcePlayed(); youTube.otherPlaying(); return am }
             let sp = spotify.isLoggedIn ? await spotifyPlayback() : nil
-            if let sp, sp.isPlaying { knownSourcePlayedAt = Date(); youTube.otherPlaying(); return sp }
+            if let sp, sp.isPlaying { markKnownSourcePlayed(); youTube.otherPlaying(); return sp }
             let knownAt = max(knownSourcePlayedAt, appleMusic.changedAt)
             if let yt = youTube.sampleNow(otherSourceAt: knownAt) {
                 // Already the song and still playing: it keeps the lyrics (an Apple Music notice while it stays
@@ -825,6 +986,7 @@ final class NowPlayingCoordinator: ObservableObject {
         setLyrics(fetched, for: track)
         store.save(fetched, for: track) // original script, so romanizer fixes reach cached songs
         status = fetched.isSynced ? "Synced lyrics" : "Plain lyrics (no timing)"
+        wakeLoop()
     }
 
     /// The lyrics as stored (original script, no Atmos shift), to re-derive `lyrics` when the route changes.
@@ -836,13 +998,15 @@ final class NowPlayingCoordinator: ObservableObject {
     private func setLyrics(_ stored: TimedLyrics, for track: NowPlayingTrack) {
         storedLyrics = stored
         var display = Transliterator.romanized(stored)
-        if track.source == .appleMusic, let spatial = stored.spatialLyricOffsetMs, Self.atmosLikely {
+        let atmos = isAtmosLikely
+        if track.source == .appleMusic, let spatial = stored.spatialLyricOffsetMs, atmos {
             display.offsetMs -= spatial // offsetMs > 0 = sooner; Apple's offset > 0 = later
         }
         if display.offsetMs != lyrics?.offsetMs || display.lines != lyrics?.lines {
-            EventLog.log("lyrics timing \"\(track.title)\" atmos=\(Self.atmosLikely) shift=\(display.offsetMs)ms")
+            EventLog.log("lyrics timing \"\(track.title)\" atmos=\(atmos) shift=\(display.offsetMs)ms")
         }
         lyrics = display
+        lyricsRevision &+= 1
         refreshLineDates()
     }
 
@@ -857,18 +1021,101 @@ final class NowPlayingCoordinator: ObservableObject {
         }
     }
 
-    /// Spotify's and YouTube Music's album art (Apple Music's comes from MediaPlayer): the lyrics
-    /// screen's backdrop, and the Album background's colour and blurred art on the lock screen and CarPlay.
-    private func loadArtwork(for song: NowPlayingTrack) {
-        guard let url = song.artworkURL.flatMap(URL.init(string:)) else { return }
-        Task { [weak self] in
-            guard let (data, _) = try? await URLSession.shared.data(from: url), let image = UIImage(data: data),
-                  let self, self.track?.identityKey == song.identityKey else { return }
-            artwork = image
-            artworkBackdrop = Self.backdrop(from: image)
-            albumColor = AppleMusicSource.averageColor(image)
-            saveActivityArt(artworkBackdrop)
+    /// Prepares artwork, blurred backdrop, average colour, and 96px Live Activity JPEG off `@MainActor`,
+    /// backed by a bounded LRU `NSCache` so skipping back to a recent track is instant with zero network
+    /// or Core Image GPU cost.
+    private func prepareArtwork(for song: NowPlayingTrack) {
+        artworkTask?.cancel()
+        artworkTask = nil
+        let cacheKeyString = song.artworkURL ?? "\(song.source.rawValue)|\(song.identityKey)"
+
+        if let cached = artworkCache.object(forKey: cacheKeyString as NSString) {
+            artwork = cached.artwork
+            artworkBackdrop = cached.backdrop
+            albumColor = cached.albumColor
+            artFile = nil
+            let jpeg = cached.activityJPEG
+            let songKey = song.identityKey
+            artworkTask = Task.detached(priority: .userInitiated) { [weak self] in
+                let fileName = Self.writeActivityArt(jpeg: jpeg)
+                guard !Task.isCancelled else { return }
+                await MainActor.run { [weak self] in
+                    guard let self, self.track?.identityKey == songKey else { return }
+                    self.artFile = fileName
+                    self.publishWidgetFeed()
+                    self.wakeLoop()
+                }
+            }
+            return
         }
+
+        // Cache miss: grab local image (Apple Music / Simulator Demo) or download remote URL off main actor.
+        var localImage: UIImage?
+        #if targetEnvironment(simulator)
+        if sourceMode == .demo { localImage = DemoSource.artwork }
+        #endif
+        if localImage == nil, song.source == .appleMusic {
+            localImage = appleMusic.artworkImage()
+        }
+
+        artwork = localImage
+        artworkBackdrop = nil
+        albumColor = nil
+        artFile = nil
+
+        let remoteURL = localImage == nil ? song.artworkURL.flatMap(URL.init(string:)) : nil
+        guard localImage != nil || remoteURL != nil else {
+            Task.detached(priority: .utility) { _ = Self.writeActivityArt(jpeg: nil) }
+            return
+        }
+
+        let localSeed = localImage.map { CachedArtwork(artwork: $0, backdrop: nil, albumColor: nil, activityJPEG: nil) }
+        let songKey = song.identityKey
+        artworkTask = Task.detached(priority: .userInitiated) { [weak self] in
+            var image = localSeed?.artwork
+            if image == nil, let url = remoteURL, let (data, _) = try? await URLSession.shared.data(from: url) {
+                image = Self.downsample(data: data, maxPixel: 240) ?? UIImage(data: data)
+            }
+            guard !Task.isCancelled, let image else {
+                _ = Self.writeActivityArt(jpeg: nil)
+                return
+            }
+            let backdrop = Self.backdrop(from: image)
+            let color = AppleMusicSource.averageColor(image)
+            let jpeg = Self.renderActivityJPEG(from: backdrop)
+            let fileName = Self.writeActivityArt(jpeg: jpeg)
+            guard !Task.isCancelled else { return }
+            let entry = CachedArtwork(artwork: image, backdrop: backdrop, albumColor: color, activityJPEG: jpeg)
+            let cost = Int(image.size.width * image.size.height * image.scale * image.scale * 4)
+                + (backdrop.map { Int($0.size.width * $0.size.height * 4) } ?? 0)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.artworkCache.setObject(entry, forKey: cacheKeyString as NSString, cost: max(cost, 65_536))
+                guard self.track?.identityKey == songKey else { return }
+                self.artwork = entry.artwork
+                self.artworkBackdrop = entry.backdrop
+                self.albumColor = entry.albumColor
+                self.artFile = fileName
+                self.publishWidgetFeed()
+                self.wakeLoop()
+            }
+        }
+    }
+
+    /// Decode a remote image directly at `maxPixel` via ImageIO so large 640px+ covers never allocate
+    /// multi-megabyte full-size bitmaps just for a 52pt header and 160px blur.
+    private nonisolated static func downsample(data: Data, maxPixel: Int) -> UIImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            return nil
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        return UIImage(cgImage: cg)
     }
 
     // MARK: Sync + Live Activity
@@ -907,6 +1154,7 @@ final class NowPlayingCoordinator: ObservableObject {
         }()
 
         var state = activityState(playback, positionMs: positionMs, current: current, next: next)
+        var encodedBytes: Int?
         refreshLineDates()
         if let start = state.songStart, lineTransition != .morph { // morph needs a push per line
             // Playing: hand iOS the upcoming lines with start times and let its clock switch them.
@@ -934,29 +1182,44 @@ final class NowPlayingCoordinator: ObservableObject {
             if slide { state.probe = probe(for: state.lines?.first?.at) }
             state.slide = slide ? true : nil
             state.lite = wordsOff ? true : nil
-            // ActivityKit drops content over 4KB; long romanized lines can get there.
-            while (state.lines?.count ?? 0) > 1, ((try? JSONEncoder().encode(state))?.count ?? 0) > 3_500 {
-                state.lines?.removeLast()
+            // ActivityKit drops content over 4KB; skip JSON encoding entirely when state is unchanged from last tick.
+            if state == lastUntrimmedActivityState, let cached = lastTrimmedActivityState {
+                state = cached.state
+                encodedBytes = cached.bytes
+            } else {
+                let untrimmed = state
+                var bytes = (try? Self.jsonEncoder.encode(state).count) ?? 0
+                while (state.lines?.count ?? 0) > 1, bytes > 3_500 {
+                    state.lines?.removeLast()
+                    bytes = (try? Self.jsonEncoder.encode(state).count) ?? 0
+                }
+                lastUntrimmedActivityState = untrimmed
+                lastTrimmedActivityState = (state, bytes)
+                encodedBytes = bytes
             }
         }
         publishWidgetFeed()
         guard allowsLiveActivity else {
             await liveActivity.endAll()
+            refreshActivityDiagnostics()
             return
         }
-        await liveActivity.ensureActivity(songId: playback.track.identityKey, initial: state)
+        let ensured = await liveActivity.ensureActivity(songId: playback.track.identityKey, initial: state)
         if state.lines?.contains(where: { $0.w != nil }) == true { lastWordPush = Date() }
         noteSlideSent(state)
-        await liveActivity.update(state)
+        let pushed = await liveActivity.update(state, encodedBytes: encodedBytes)
+        if ensured || pushed { refreshActivityDiagnostics() }
     }
 
     private func syncLiveActivity(songId: String, state: LyricsActivityAttributes.ContentState) async {
         guard allowsLiveActivity else {
             await liveActivity.endAll()
+            refreshActivityDiagnostics()
             return
         }
-        await liveActivity.ensureActivity(songId: songId, initial: state)
-        await liveActivity.update(state)
+        let ensured = await liveActivity.ensureActivity(songId: songId, initial: state)
+        let pushed = await liveActivity.update(state)
+        if ensured || pushed { refreshActivityDiagnostics() }
     }
 
     /// Away from CarPlay the lock screen slides lines up, from a push per line. In the car iOS
@@ -1011,13 +1274,22 @@ final class NowPlayingCoordinator: ObservableObject {
         min(max(d.sorted()[d.count / 2] + LyricsActivityAttributes.slideSeconds, 0.2), 2)
     }
 
+    private struct SlidePartsKey: Equatable {
+        let lyricsRevision: UInt64
+        let totalShiftMs: Int
+        let songStart: Date
+        let width: Double
+        let size: CGFloat
+        let words: Bool
+        let rows: Int
+    }
+
     /// The lock screen's lyric width, as the widget last reported it (`RenderStamp`).
     private var slideWidth = UserDefaults.standard.object(forKey: "slide.width") as? Double
-    private var slidePartsCache: (key: String, parts: [LyricsActivityAttributes.TimedLine])?
+    private var slidePartsCache: (key: SlidePartsKey, parts: [LyricsActivityAttributes.TimedLine])?
 
     /// The whole song cut to the lock screen's width exactly as the widget would (LyricFit), cached per
-    /// song clock. Nil until the widget has reported its width: it then cuts lines itself.
-    /// ponytail: keyed by line count and last line time; a lyrics swap matching both reuses old parts.
+    /// song clock.
     private func slideParts(_ lyrics: TimedLyrics, start: Date, words: Bool) -> [LyricsActivityAttributes.TimedLine]? {
         // In the car (Karaoke 2) the lines are cut to CarPlay's width and size (the widget's LyricsSmallView);
         // the lock screen shows the same, shorter parts.
@@ -1029,7 +1301,15 @@ final class NowPlayingCoordinator: ObservableObject {
         let width = car ?? slideWidth ?? Double(min(screen.width, screen.height)) - 52 // 350 of 402 pt (simulator report)
         let size: CGFloat = car == nil ? 20 : (carPlayProgress ? 18 : 20)
         let rows = lineTransition.lineStyle == .karaoke || car != nil ? 1 : 2
-        let key = "\(lyrics.lines.count)|\(lyrics.lines.last?.timeMs ?? 0)|\(lyrics.offsetMs)|\(engine.userOffsetMs)|\(start.timeIntervalSinceReferenceDate)|\(width)|\(size)|\(words)|\(rows)"
+        let key = SlidePartsKey(
+            lyricsRevision: lyricsRevision,
+            totalShiftMs: lyrics.offsetMs + engine.userOffsetMs,
+            songStart: start,
+            width: width,
+            size: size,
+            words: words,
+            rows: rows
+        )
         if let cache = slidePartsCache, cache.key == key { return cache.parts }
         let all = Self.lyricWindow(lyrics, index: 0, songStart: start, userOffsetMs: engine.userOffsetMs, words: words,
                                    slide: true, count: lyrics.lines.count)
@@ -1039,6 +1319,7 @@ final class NowPlayingCoordinator: ObservableObject {
     }
 
     private func learnSlideLead() {
+        guard !slideSent.isEmpty || slideWidth == nil else { return }
         guard let stamp = RenderStamp.read() else { return }
         if stamp.width >= 100, stamp.width != slideWidth { // a phone's lock screen lyrics are ~300pt wide
             EventLog.log("lock screen lyric width \(Int(stamp.width))pt")
@@ -1065,16 +1346,65 @@ final class NowPlayingCoordinator: ObservableObject {
         slideSent[key] = now
     }
 
-    /// The loop's pause: 1s, or until the lock screen's next line push is due.
+    /// Adaptive tick cadence: 1s while playing (or exact slide/probe timing on Lock Screen), 5s when
+    /// paused, 10s when idle — woken immediately by Apple Music, Spotify, MediaRemote, or user actions.
+    nonisolated static func tickDelay(
+        isPlaying: Bool,
+        hasTrack: Bool,
+        missCount: Int,
+        slides: Bool,
+        nextSlideIn: TimeInterval?,
+        nextProbeIn: TimeInterval?,
+        updateTestActive: Bool,
+        youTubeNeedsFastTick: Bool,
+        retryIn: TimeInterval?
+    ) -> TimeInterval {
+        if updateTestActive { return 1 }
+        var cap: TimeInterval
+        if isPlaying || youTubeNeedsFastTick || (missCount > 0 && missCount < 3) {
+            cap = 1
+        } else if hasTrack {
+            cap = 5
+        } else {
+            cap = 10
+        }
+        if let retryIn, retryIn > 0 { cap = min(cap, max(0.2, retryIn)) }
+        if slides, isPlaying {
+            var best = cap
+            if let nextSlideIn { best = min(best, nextSlideIn) }
+            if let nextProbeIn, nextProbeIn > -1 { best = min(best, nextProbeIn) }
+            return min(cap, max(0.05, best))
+        }
+        return cap
+    }
+
+    /// The loop's pause: adaptive based on playback state, or until the lock screen's next line push is due.
     private var nextTickDelay: TimeInterval {
-        guard slides, !lineDates.isEmpty else { return 1 }
-        let ahead = Date().addingTimeInterval(slideLead)
-        let dates = slidePartsCache?.parts.map(\.at) ?? lineDates
-        let toLine = dates.first(where: { $0 > ahead })?.timeIntervalSince(ahead) ?? 1
-        // A probe more than 1s overdue isn't being taken (no song clock, e.g. a song with no length):
-        // don't wake 20 times a second for it; the next slide tick takes it.
-        let toProbe = probesLeft > 0 && nextProbeAt.timeIntervalSinceNow > -1 ? nextProbeAt.timeIntervalSinceNow : 1
-        return min(1, max(0.05, min(toLine, toProbe)))
+        let now = Date()
+        let isPlaying = lastPlayback?.isPlaying == true
+        let slideActive = slides && isPlaying && !lineDates.isEmpty
+        var nextSlideIn: TimeInterval?
+        if slideActive {
+            let ahead = now.addingTimeInterval(slideLead)
+            if let parts = slidePartsCache?.parts {
+                nextSlideIn = parts.first(where: { $0.at > ahead })?.at.timeIntervalSince(ahead)
+            } else {
+                nextSlideIn = lineDates.first(where: { $0 > ahead })?.timeIntervalSince(ahead)
+            }
+        }
+        let nextProbeIn = probesLeft > 0 ? nextProbeAt.timeIntervalSince(now) : nil
+        let retryIn = lyricsRetryAt?.timeIntervalSince(now)
+        return Self.tickDelay(
+            isPlaying: isPlaying,
+            hasTrack: track != nil,
+            missCount: missCount,
+            slides: slideActive,
+            nextSlideIn: nextSlideIn,
+            nextProbeIn: nextProbeIn,
+            updateTestActive: updateTestUntil != nil,
+            youTubeNeedsFastTick: youTube.needsFastTick,
+            retryIn: retryIn
+        )
     }
 
     /// Safety net for the heavy extras: if iOS ends the Live Activity within a minute of an update
@@ -1085,6 +1415,7 @@ final class NowPlayingCoordinator: ObservableObject {
     private var wordsOff = false
 
     private func activityEndedBySystem() {
+        refreshActivityDiagnostics()
         guard !wordsOff, let last = lastWordPush, Date().timeIntervalSince(last) < 60 else { return }
         wordsOff = true
         EventLog.log("word sweep OFF for this drive: the activity ended \(Int(Date().timeIntervalSince(last)))s after a word push")
@@ -1099,6 +1430,22 @@ final class NowPlayingCoordinator: ObservableObject {
     /// reloads only when the feed changes, 2s after the last change: a song change, its lyrics
     /// landing and the anchor settling ~1s in then cost one reload, not three.
     private func publishWidgetFeed() {
+        let playing = lastPlayback?.isPlaying == true
+        let key = WidgetFeedKey(
+            trackKey: track?.identityKey,
+            title: track?.title,
+            artist: track?.artist,
+            background: activityBackground,
+            isPlaying: playing,
+            hidingForDriving: hidingForDriving,
+            isSynced: lyrics?.isSynced == true,
+            songStart: playing && !lineDates.isEmpty ? songStartAnchor : nil,
+            lyricsRevision: lyricsRevision,
+            totalShiftMs: (lyrics?.offsetMs ?? 0) + engine.userOffsetMs,
+            pausedLineIndex: (!playing || lineDates.isEmpty) ? currentLineIndex : nil
+        )
+        guard key != lastWidgetFeedKey else { return }
+        lastWidgetFeedKey = key
         let feed = makeWidgetFeed()
         guard feed != widgetFeed else { return }
         widgetFeed = feed
@@ -1221,26 +1568,29 @@ final class NowPlayingCoordinator: ObservableObject {
     private var artFile: String?
     nonisolated static let artDim = 0.7
 
-    /// Saves this song's blurred artwork for the Live Activity: 96px, darkened, a few KB. A new name
-    /// per song so the widget never shows the last song's; older files are deleted.
-    private func saveActivityArt(_ backdrop: UIImage?) {
-        artFile = nil
-        guard let dir = AppGroup.url else { return }
-        let fm = FileManager.default
-        for old in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] where old.hasPrefix("art-") {
-            try? fm.removeItem(at: dir.appendingPathComponent(old))
-        }
-        guard let backdrop else { return }
+    /// Renders the 96px darkened JPEG for the Live Activity off `@MainActor`.
+    nonisolated static func renderActivityJPEG(from backdrop: UIImage?) -> Data? {
+        guard let backdrop else { return nil }
         let size = CGSize(width: 96, height: 96)
         let image = UIGraphicsImageRenderer(size: size).image { ctx in
             backdrop.draw(in: CGRect(origin: .zero, size: size))
             UIColor.black.withAlphaComponent(1 - Self.artDim).setFill()
             ctx.fill(CGRect(origin: .zero, size: size))
         }
+        return image.jpegData(compressionQuality: 0.7)
+    }
+
+    /// Writes the darkened JPEG into the App Group container (deleting older `art-*` files) off `@MainActor`.
+    nonisolated static func writeActivityArt(jpeg: Data?) -> String? {
+        guard let dir = AppGroup.url else { return nil }
+        let fm = FileManager.default
+        for old in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] where old.hasPrefix("art-") {
+            try? fm.removeItem(at: dir.appendingPathComponent(old))
+        }
+        guard let jpeg else { return nil }
         let name = "art-\(UUID().uuidString.prefix(8)).jpg"
-        guard let data = image.jpegData(compressionQuality: 0.7),
-              (try? data.write(to: dir.appendingPathComponent(name))) != nil else { return }
-        artFile = name
+        guard (try? jpeg.write(to: dir.appendingPathComponent(name))) != nil else { return nil }
+        return name
     }
 
     /// Keep the previous song-start anchor unless the new estimate moved by more than 0.25s. Each
@@ -1263,6 +1613,8 @@ final class NowPlayingCoordinator: ObservableObject {
     }
 
     private func clear() {
+        artworkTask?.cancel()
+        artworkTask = nil
         lastPlayback = nil
         spotifyAnchor = nil
         spotifyStarts = []
@@ -1271,7 +1623,14 @@ final class NowPlayingCoordinator: ObservableObject {
         track = nil
         artwork = nil
         artworkBackdrop = nil
+        albumColor = nil
+        artFile = nil
         lyrics = nil
+        lyricsRevision &+= 1
+        lastLineDatesKey = nil
+        lastWidgetFeedKey = nil
+        lastUntrimmedActivityState = nil
+        lastTrimmedActivityState = nil
         currentLineIndex = nil
         lineDates = []
         status = "Nothing playing"
@@ -1322,7 +1681,7 @@ final class NowPlayingCoordinator: ObservableObject {
         EventLog.log("tick gap \(String(format: "%.1f", gap))s (loop was suspended or blocked)")
         tickGapEvents.append(TickGapEvent(timestamp: timestamp, gap: gap))
         tickGapEvents = Array(tickGapEvents.suffix(Self.maxStoredTickGaps))
-        if let data = try? JSONEncoder().encode(tickGapEvents) {
+        if let data = try? Self.jsonEncoder.encode(tickGapEvents) {
             UserDefaults.standard.set(data, forKey: Self.tickGapsKey)
         }
     }
@@ -1335,6 +1694,15 @@ final class NowPlayingCoordinator: ObservableObject {
     }
 
     private func refreshLineDates() {
+        let key = LineDatesKey(
+            songStart: songStartAnchor,
+            lyricsRevision: lyricsRevision,
+            totalShiftMs: engine.userOffsetMs + (lyrics?.offsetMs ?? 0),
+            isPlaying: lastPlayback?.isPlaying == true,
+            positionUnknown: positionUnknown
+        )
+        guard key != lastLineDatesKey else { return }
+        lastLineDatesKey = key
         var dates: [Date] = []
         if let start = songStartAnchor, let lyrics, lyrics.isSynced, lastPlayback?.isPlaying == true, !positionUnknown {
             let shiftMs = Double(engine.userOffsetMs + lyrics.offsetMs)
@@ -1343,14 +1711,14 @@ final class NowPlayingCoordinator: ObservableObject {
         if dates != lineDates { lineDates = dates }
     }
 
-    /// Small, heavily blurred copy of the artwork, made once per song: drawing it is free, unlike a
-    /// live full-screen SwiftUI blur.
+    /// Small, heavily blurred copy of the artwork, made once per song using the shared `CIContext`:
+    /// drawing it is free, unlike a live full-screen SwiftUI blur.
     nonisolated static func backdrop(from image: UIImage?) -> UIImage? {
         guard let image, let input = CIImage(image: image) else { return nil }
         let small = input.transformed(by: CGAffineTransform(scaleX: 160 / input.extent.width, y: 160 / input.extent.height))
         let blurred = small.clampedToExtent().applyingGaussianBlur(sigma: 18).cropped(to: small.extent)
             .applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 1.35])
-        guard let cg = CIContext().createCGImage(blurred, from: small.extent) else { return nil }
+        guard let cg = AppleMusicSource.sharedCIContext.createCGImage(blurred, from: small.extent) else { return nil }
         return UIImage(cgImage: cg)
     }
 }

@@ -99,31 +99,57 @@ public struct LRCLibClient: Sendable {
     /// original gap (up to 250ms), so two different lines can't end up with the same time.
     /// Needs 3+ comparable uploads; returns the lyrics unchanged and shift 0 otherwise.
     /// ponytail: majority timing, not ground truth. Copies of one upload count as separate votes.
+    private static func normalizeLineKey(_ s: String) -> String {
+        s.lowercased().filter { $0.isLetter || $0.isNumber }
+    }
+
     static func consensusTimed(_ chosen: TimedLyrics, versions: [Response], durationMs: Int?) -> (lyrics: TimedLyrics, shiftMs: Int) {
-        func key(_ s: String) -> String { s.lowercased().filter { $0.isLetter || $0.isNumber } }
-        let uploads: [(lines: [(key: String, ms: Int)], shift: Int)] = versions.compactMap { r in
+        let chosenEntries: [(key: String, ms: Int)] = chosen.lines.map { (normalizeLineKey($0.text), $0.timeMs - chosen.offsetMs) }
+        struct IndexedUpload {
+            var lines: [(key: String, ms: Int)]
+            var byKey: [String: [Int]]
+            var shift: Int
+        }
+        let uploads: [IndexedUpload] = versions.compactMap { r in
             guard let synced = r.syncedLyrics, !synced.isEmpty else { return nil }
             if let durationMs, let d = r.duration, abs(d - Double(durationMs) / 1000) > 2 { return nil }
             let u = LRCParser.parse(synced)
-            guard let shift = lineShiftMs(from: chosen, to: u), abs(shift) <= 2_000 else { return nil }
-            return (u.lines.map { (key($0.text), $0.timeMs - u.offsetMs) }, shift)
+            let entries: [(key: String, ms: Int)] = u.lines.map { (normalizeLineKey($0.text), $0.timeMs - u.offsetMs) }
+            guard let shift = lineShiftMs(from: chosenEntries, to: entries), abs(shift) <= 2_000 else { return nil }
+            var byKey: [String: [Int]] = [:]
+            byKey.reserveCapacity(entries.count)
+            for (idx, entry) in entries.enumerated() where !entry.key.isEmpty {
+                byKey[entry.key, default: []].append(idx)
+            }
+            return IndexedUpload(lines: entries, byKey: byKey, shift: shift)
         }
         guard uploads.count >= 3 else { return (chosen, 0) }
         let overall = median(uploads.map(\.shift))
         var out = chosen
         var previous: Int?
         var used = Array(repeating: -1, count: uploads.count) // last line taken from each upload
+        var votes: [Int] = []
+        votes.reserveCapacity(uploads.count)
         for i in out.lines.indices {
-            let mine = chosen.lines[i].timeMs - chosen.offsetMs
-            let k = key(chosen.lines[i].text)
-            var votes: [Int] = []
+            let mine = chosenEntries[i].ms
+            let k = chosenEntries[i].key
+            votes.removeAll(keepingCapacity: true)
             if !k.isEmpty {
                 for (u, upload) in uploads.enumerated() {
                     // In order and never reused, so a repeated line can't borrow its twin's time.
+                    guard let positions = upload.byKey[k] else { continue }
                     let target = mine + upload.shift
-                    let candidates = upload.lines.indices.filter { $0 > used[u] && upload.lines[$0].key == k }
-                    if let j = candidates.min(by: { abs(upload.lines[$0].ms - target) < abs(upload.lines[$1].ms - target) }),
-                       abs(upload.lines[j].ms - target) <= 1_500 {
+                    var bestIdx: Int?
+                    var bestDist = Int.max
+                    let minAllowed = used[u]
+                    for idx in positions where idx > minAllowed {
+                        let dist = abs(upload.lines[idx].ms - target)
+                        if dist < bestDist {
+                            bestDist = dist
+                            bestIdx = idx
+                        }
+                    }
+                    if let j = bestIdx, bestDist <= 1_500 {
                         votes.append(upload.lines[j].ms)
                         used[u] = j
                     }
@@ -133,7 +159,7 @@ public struct LRCLibClient: Sendable {
             if let previous {
                 // Never on top of (or before) the previous line: keep at least this line's original
                 // gap, up to 250ms. Lines the uploader timed together stay together.
-                let originalGap = max(0, mine - (chosen.lines[i - 1].timeMs - chosen.offsetMs))
+                let originalGap = max(0, mine - chosenEntries[i - 1].ms)
                 t = max(t, previous + min(originalGap, 250))
             }
             previous = t
@@ -163,14 +189,19 @@ public struct LRCLibClient: Sendable {
     /// Median of `to - from` effective line times over lines with the same text, matched in order;
     /// nil with fewer than 5 matches (different language/script, or too little in common).
     static func lineShiftMs(from a: TimedLyrics, to b: TimedLyrics) -> Int? {
-        func key(_ s: String) -> String { s.lowercased().filter { $0.isLetter || $0.isNumber } }
+        let aEntries = a.lines.map { (normalizeLineKey($0.text), $0.timeMs - a.offsetMs) }
+        let bEntries = b.lines.map { (normalizeLineKey($0.text), $0.timeMs - b.offsetMs) }
+        return lineShiftMs(from: aEntries, to: bEntries)
+    }
+
+    private static func lineShiftMs(from a: [(key: String, ms: Int)], to b: [(key: String, ms: Int)]) -> Int? {
         var diffs: [Int] = []
         var j = 0
-        for line in a.lines where !key(line.text).isEmpty {
-            guard let k = b.lines[j...].firstIndex(where: { key($0.text) == key(line.text) }) else { continue }
-            diffs.append((b.lines[k].timeMs - b.offsetMs) - (line.timeMs - a.offsetMs))
+        for line in a where !line.key.isEmpty {
+            guard let k = b[j...].firstIndex(where: { $0.key == line.key }) else { continue }
+            diffs.append(b[k].ms - line.ms)
             j = k + 1
-            if j == b.lines.count { break }
+            if j == b.count { break }
         }
         return diffs.count >= 5 ? median(diffs) : nil
     }
@@ -185,16 +216,18 @@ public struct LRCLibClient: Sendable {
     /// script within 2s of the track's length wins over a closer one we'd have to romanize. Ties
     /// keep LRCLIB's order.
     static func bestMatch(_ results: [Response], durationMs: Int?, preferLatin: Bool = false) -> Response? {
-        func rank(_ r: Response) -> (Int, Int, Double) {
+        var best: (response: Response, rank: (Int, Int, Double))?
+        for r in results where r.syncedLyrics?.isEmpty == false || r.plainLyrics?.isEmpty == false {
             let synced = r.syncedLyrics?.isEmpty == false ? 0 : 1
             let diff = durationMs.flatMap { ms in r.duration.map { abs($0 - Double(ms) / 1000) } } ?? 0
             let latin = preferLatin && diff <= 2
                 && !Transliterator.needsRomanization(r.syncedLyrics ?? r.plainLyrics ?? "") ? 0 : 1
-            return (synced, latin, diff)
+            let rank = (synced, latin, diff)
+            if best == nil || rank < best!.rank {
+                best = (r, rank)
+            }
         }
-        return results
-            .filter { $0.syncedLyrics?.isEmpty == false || $0.plainLyrics?.isEmpty == false }
-            .min { rank($0) < rank($1) }
+        return best?.response
     }
 
     /// Exact get (with search as the fallback), prefer a hand-typed Latin upload over one we'd

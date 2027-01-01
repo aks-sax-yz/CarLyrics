@@ -20,9 +20,12 @@ final class AppleMusicAccount: ObservableObject {
     @Published private(set) var needsSignIn = false
     @Published private(set) var via: Via?
 
+    private static let jsonEncoder = JSONEncoder()
+    private static let jsonDecoder = JSONDecoder()
+
     private var saved: Saved? {
         didSet {
-            Keychain.set(saved.flatMap { try? JSONEncoder().encode($0) }, Self.keychainService)
+            Keychain.set(saved.flatMap { try? Self.jsonEncoder.encode($0) }, Self.keychainService)
             via = saved?.via
         }
     }
@@ -33,7 +36,7 @@ final class AppleMusicAccount: ObservableObject {
 
     init() {
         enabled = UserDefaults.standard.object(forKey: Self.enabledKey) as? Bool ?? true
-        saved = Keychain.data(Self.keychainService).flatMap { try? JSONDecoder().decode(Saved.self, from: $0) }
+        saved = Keychain.data(Self.keychainService).flatMap { try? Self.jsonDecoder.decode(Saved.self, from: $0) }
         if let saved { status = "Connected · store \(saved.tokens.storefront.uppercased())" }
     }
 

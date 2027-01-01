@@ -264,6 +264,7 @@ struct DiagnosticsView: View {
         }
         .navigationTitle("Diagnostics")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear { EventLog.flush() }
     }
 
     private var keepAliveLabel: String {

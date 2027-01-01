@@ -51,6 +51,7 @@ struct YTMTimeline: Codable, Equatable {
     private var fresh = true
 
     var positionKnown: Bool { song != nil && !guessed && (playing ? start != nil : pausedMs != nil) }
+    var hasPendingSuspect: Bool { suspect != nil }
 
     func positionMs(at now: Date) -> Int? {
         playing ? start.map { Int(now.timeIntervalSince($0) * 1000) } : pausedMs
@@ -171,6 +172,12 @@ final class YouTubeMusicSource: ObservableObject {
     var songSince: Date? { timeline.songSince }
     /// The latest "playing changed" signal (any app's play, pause or skip).
     private(set) var lastPlaySignal = Date.distantPast
+    /// Called immediately on MediaRemote playback signals so the coordinator wakes from idle/paused sleep.
+    var onSignal: (() -> Void)?
+    /// True while YouTube Music is actively polling in burst mode, playing, or awaiting a suspect settle.
+    var needsFastTick: Bool {
+        isSignedIn && (Date() < burstUntil || timeline.playing || timeline.hasPendingSuspect)
+    }
 
     private var timeline: YTMTimeline {
         didSet { if timeline != oldValue { save() } }
@@ -181,20 +188,28 @@ final class YouTubeMusicSource: ObservableObject {
     private var burstUntil = Date.distantPast
     private var lastError: String?
 
+    private static let jsonEncoder = JSONEncoder()
+    private static let jsonDecoder = JSONDecoder()
+    private nonisolated static let utcCalendar: Calendar = {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = .gmt
+        return cal
+    }()
+    private nonisolated static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
     private static let stateKey = "youtubeMusic.timeline"
     static let signInURL = URL(string: "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F")!
     private static let origin = "https://music.youtube.com"
 
     private init() {
         var saved = UserDefaults.standard.data(forKey: Self.stateKey)
-            .flatMap { try? JSONDecoder().decode(YTMTimeline.self, from: $0) } ?? YTMTimeline()
+            .flatMap { try? Self.jsonDecoder.decode(YTMTimeline.self, from: $0) } ?? YTMTimeline()
         saved.relaunched()
         timeline = saved
         Task { await refreshSignIn() }
     }
 
     private func save() {
-        UserDefaults.standard.set(try? JSONEncoder().encode(timeline), forKey: Self.stateKey)
+        UserDefaults.standard.set(try? Self.jsonEncoder.encode(timeline), forKey: Self.stateKey)
     }
 
     func refreshSignIn() async {
@@ -218,6 +233,8 @@ final class YouTubeMusicSource: ObservableObject {
     }
 
     private func signal(playState: Bool) {
+        onSignal?()
+        guard isSignedIn else { return }
         let now = Date()
         timeline.signal(at: now, playState: playState)
         if playState { lastPlaySignal = now }
@@ -284,6 +301,22 @@ final class YouTubeMusicSource: ObservableObject {
             .filter { $0.domain.hasSuffix("youtube.com") && ($0.expiresDate ?? .distantFuture) > Date() }
     }
 
+    private nonisolated static func clientVersion(for date: Date) -> String {
+        let c = utcCalendar.dateComponents([.year, .month, .day], from: date.addingTimeInterval(-86_400))
+        return String(format: "1.%04d%02d%02d.01.00", c.year ?? 2026, c.month ?? 1, c.day ?? 1)
+    }
+
+    private nonisolated static func sha1Hex(_ input: String) -> String {
+        let digest = Insecure.SHA1.hash(data: Data(input.utf8))
+        var out: [UInt8] = []
+        out.reserveCapacity(40)
+        for b in digest {
+            out.append(hexDigits[Int(b >> 4)])
+            out.append(hexDigits[Int(b & 0x0F)])
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
     /// The newest song in YouTube Music's history, the way music.youtube.com asks for it (InnerTube
     /// `FEmusic_history`, signed with the login's SAPISID cookie).
     private static func historyTop() async throws -> YTMTimeline.Song? {
@@ -291,8 +324,9 @@ final class YouTubeMusicSource: ObservableObject {
         guard let sapisid = (jar.first { $0.name == "__Secure-3PAPISID" } ?? jar.first { $0.name == "SAPISID" })?.value else {
             throw HistoryError.signedOut
         }
-        let ts = Int(Date().timeIntervalSince1970)
-        let hash = Insecure.SHA1.hash(data: Data("\(ts) \(sapisid) \(origin)".utf8)).map { String(format: "%02x", $0) }.joined()
+        let now = Date()
+        let ts = Int(now.timeIntervalSince1970)
+        let hash = sha1Hex("\(ts) \(sapisid) \(origin)")
         var r = URLRequest(url: URL(string: "\(origin)/youtubei/v1/browse?prettyPrint=false")!, timeoutInterval: 8)
         r.httpMethod = "POST"
         r.httpShouldHandleCookies = false
@@ -303,10 +337,7 @@ final class YouTubeMusicSource: ObservableObject {
         r.setValue(origin, forHTTPHeaderField: "X-Origin")
         r.setValue("0", forHTTPHeaderField: "X-Goog-AuthUser")
         r.setValue(SignInWebView.safariUserAgent, forHTTPHeaderField: "User-Agent")
-        let f = DateFormatter()
-        f.dateFormat = "yyyyMMdd"
-        f.timeZone = .gmt
-        let version = "1.\(f.string(from: Date().addingTimeInterval(-86_400))).01.00" // the web client's own scheme
+        let version = clientVersion(for: now) // the web client's own scheme
         r.httpBody = try JSONSerialization.data(withJSONObject: [
             "browseId": "FEmusic_history",
             "context": ["client": ["clientName": "WEB_REMIX", "clientVersion": version, "hl": "en"]],
@@ -340,10 +371,7 @@ final class YouTubeMusicSource: ObservableObject {
             guard status == 200 else { throw LyricsError.http(status) }
             return try JSONSerialization.jsonObject(with: data)
         }
-        let f = DateFormatter()
-        f.dateFormat = "yyyyMMdd"
-        f.timeZone = .gmt
-        let web = ["clientName": "WEB_REMIX", "clientVersion": "1.\(f.string(from: Date().addingTimeInterval(-86_400))).01.00", "hl": "en"]
+        let web = ["clientName": "WEB_REMIX", "clientVersion": clientVersion(for: Date()), "hl": "en"]
         let next = try await post("next", ["videoId": videoID, "context": ["client": web]])
         guard let tab = firstString(in: next, key: "browseId", prefix: "MPLY") else { throw LyricsError.notFound }
         let app: [String: Any] = ["clientName": "ANDROID_MUSIC", "clientVersion": "7.27.52", "androidSdkVersion": 34, "hl": "en"]
@@ -407,7 +435,7 @@ final class YouTubeMusicSource: ObservableObject {
             .map { texts($0).joined() }
         let art = (first("musicThumbnailRenderer", in: item)?["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]]
         let artURL = (art?.last?["url"] as? String)?
-            .replacingOccurrences(of: #"=w\d+-h\d+"#, with: "=w544-h544", options: .regularExpression)
+            .replacing(#/=w\d+-h\d+/#, with: "=w544-h544")
         return .init(id: id, title: title, artist: artist, album: album?.isEmpty == false ? album : nil,
                      durationMs: fixed.flatMap(durationMs), artworkURL: artURL)
     }

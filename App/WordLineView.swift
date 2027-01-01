@@ -15,19 +15,40 @@ struct WordLineView: View {
     let lineTimeMs: Int
     let fontSize: CGFloat
     /// Held-word swell: only for real word timings, not `estimated` ones.
-    var swell = true
+    let swell: Bool
+
+    /// Precomputed once per line instead of rebuilt 60–120×/s inside `TimelineView(.animation)`.
+    private let attributedText: Text
+    private let timings: [(start: Int, end: Int)]
+    private let allowSwell: Bool
+
+    init(words: [LyricsLine.Word], lineEndMs: Int?, lineStart: Date, lineTimeMs: Int, fontSize: CGFloat, swell: Bool = true) {
+        self.words = words
+        self.lineEndMs = lineEndMs
+        self.lineStart = lineStart
+        self.lineTimeMs = lineTimeMs
+        self.fontSize = fontSize
+        self.swell = swell
+        self.allowSwell = swell && !ProcessInfo.processInfo.isLowPowerModeEnabled
+        self.attributedText = words.enumerated().reduce(Text("")) { text, item in
+            let (i, word) = item
+            let piece = Text(word.text).customAttribute(WordIndex(i))
+            return i == 0 ? piece : text + Text(" ") + piece
+        }
+        self.timings = words.indices.map { i in
+            let start = words[i].timeMs
+            let next = i + 1 < words.count ? words[i + 1].timeMs : nil
+            let end = words[i].endMs ?? next ?? lineEndMs ?? start + 600
+            return (start, max(end, start + 1))
+        }
+    }
 
     var body: some View {
         TimelineView(.animation) { context in
             let nowMs = lineTimeMs + Int(context.date.timeIntervalSince(lineStart) * 1000)
-            words.enumerated().reduce(Text("")) { text, item in
-                let (i, word) = item
-                let piece = Text(word.text).customAttribute(WordIndex(i))
-                return i == 0 ? piece : text + Text(" ") + piece
-            }
-            .font(.system(size: fontSize, weight: .bold))
-            .textRenderer(WordLineRenderer(nowMs: nowMs, timings: timings, em: fontSize,
-                                    swell: swell && !ProcessInfo.processInfo.isLowPowerModeEnabled))
+            attributedText
+                .font(.system(size: fontSize, weight: .bold))
+                .textRenderer(WordLineRenderer(nowMs: nowMs, timings: timings, em: fontSize, swell: allowSwell))
         }
     }
 
@@ -44,16 +65,6 @@ struct WordLineView: View {
             let e = start + Int(span * Double(at) / total)
             at += 1
             return LyricsLine.Word(timeMs: s, text: String(w), endMs: e)
-        }
-    }
-
-    /// Each word's [start, end): its own end, else the next word's start, else the line's end.
-    private var timings: [(start: Int, end: Int)] {
-        words.indices.map { i in
-            let start = words[i].timeMs
-            let next = i + 1 < words.count ? words[i + 1].timeMs : nil
-            let end = words[i].endMs ?? next ?? lineEndMs ?? start + 600
-            return (start, max(end, start + 1))
         }
     }
 }
@@ -84,12 +95,30 @@ struct WordLineRenderer: TextRenderer {
     }
 
     private func drawWord(_ run: Text.Layout.Run, timing: (start: Int, end: Int), in context: GraphicsContext) {
+        // Fast path: word hasn't started yet → uniformly dim, no lift, no glow, zero glyph array allocation.
+        if nowMs <= timing.start {
+            var c = context
+            c.opacity = 0.4
+            c.draw(run)
+            return
+        }
+
+        let duration = Double(timing.end - timing.start) / 1000
+        let elapsed = Double(nowMs - timing.start) / 1000
+
+        // Fast path: word finished and either not a held-glow word or its glow envelope has completely decayed.
+        if elapsed >= duration {
+            let glows = swell && duration >= 0.7
+            if !glows || elapsed >= 0.4 * duration + max(2 * duration, 0.05) + min(duration, 3) {
+                context.draw(run)
+                return
+            }
+        }
+
         let slices = Array(run)
         guard let first = slices.first, let last = slices.last else { return }
         let minX = first.typographicBounds.rect.minX
         let width = max(last.typographicBounds.rect.maxX - minX, 1)
-        let duration = Double(timing.end - timing.start) / 1000
-        let elapsed = Double(nowMs - timing.start) / 1000
         let p = min(max(elapsed / duration, 0), 1)
 
         // The bright edge: ±0.45em soft, crossing the word over its duration.

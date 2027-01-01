@@ -62,7 +62,7 @@ struct WidgetFeed: Codable, Equatable {
 /// iOS 27 hands out a private container even for an ID it doesn't grant, and a test build (SideStore's
 /// bundle ID, Xcode's group) had the app and the widget each in a folder of its own (2026-11-28).
 enum AppGroup {
-    static var url: URL? { id.flatMap { FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0) } }
+    static let url: URL? = id.flatMap { FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0) }
 
     /// The group picked (see above).
     static let id: String? = {
@@ -94,7 +94,7 @@ enum AppGroup {
         return entitlements["com.apple.security.application-groups"] as? [String]
     }
 
-    static var feedURL: URL? { url?.appendingPathComponent("widget-feed.json") }
+    static let feedURL: URL? = url?.appendingPathComponent("widget-feed.json")
 
     /// For events.log: the folder picked, each candidate's folder, the widget's groups and what's in the folder.
     static var describe: String {
@@ -112,7 +112,8 @@ enum AppGroup {
 enum RenderStamp {
     /// In the group's shared settings, not a file: on Akshat's phone the widget's file writes to the shared folder
     /// never landed (2026-11-30: the app saw its own files there, none of the widget's), though reads worked.
-    private static var shared: UserDefaults? { AppGroup.id.flatMap { UserDefaults(suiteName: $0) } }
+    /// `UserDefaults` is documented thread-safe by Apple.
+    private nonisolated(unsafe) static let shared: UserDefaults? = AppGroup.id.flatMap { UserDefaults(suiteName: $0) }
 
     /// Widget side. `key` names the push: its probe, else the slide's first line time. `width`: the
     /// lyrics' width, so the app can cut long lines exactly as LyricFit does here and push each part.

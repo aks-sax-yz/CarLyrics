@@ -163,12 +163,25 @@ struct LyricsSmallView: View {
 /// Behind the lyrics on CarPlay and the lock screen: the Album background's blurred artwork when the
 /// app saved one, else the picked colour (CarPlay ignores `activityBackgroundTint`, so it's painted
 /// here); nothing on Glass. A still image: no timers, no CPU after the first draw.
+/// Caches the current song's 96px image in memory so per-line updates don't re-read/re-decode JPEG.
 struct ArtBackdrop: View {
     let state: LyricsActivityAttributes.ContentState
 
+    @MainActor private static var cachedName: String?
+    @MainActor private static var cachedImage: UIImage?
+
+    @MainActor
+    private static func image(named name: String) -> UIImage? {
+        if cachedName == name, let cachedImage { return cachedImage }
+        guard let path = AppGroup.url?.appendingPathComponent(name).path,
+              let image = UIImage(contentsOfFile: path) else { return nil }
+        cachedName = name
+        cachedImage = image
+        return image
+    }
+
     var body: some View {
-        if let name = state.art, let path = AppGroup.url?.appendingPathComponent(name).path,
-           let image = UIImage(contentsOfFile: path) {
+        if let name = state.art, let image = Self.image(named: name) {
             Image(uiImage: image).resizable().scaledToFill()
         } else if let color = state.background?.color {
             color
@@ -392,8 +405,9 @@ struct ClockedText: View {
             let words = lines[i].words
             if let size = wordFontSize, let words {
                 let font = LyricFit.font(size)
-                let pieces = WordSweep.segments(words, text: lines[i].text, font: font)
-                let held = WordSweep.held(words, text: lines[i].text, font: font)
+                let layout = WordSweep.layout(words, text: lines[i].text, font: font, includeHeld: glow)
+                let pieces = layout.segments
+                let held = layout.held
                 dim
                     .overlay { lit.mask { WordMask(at: lines[i].at, segments: pieces) } }
                     .overlay {
@@ -403,7 +417,7 @@ struct ClockedText: View {
                         // glow has already faded (a tight mask showed as a box). Only the word itself
                         // casts it: the whole row's glow, cut to that room, still showed a box with the
                         // neighbours' glow and letters in it (2026-11-27).
-                        if glow {
+                        if glow, !held.isEmpty {
                             let g = size * 0.22
                             ForEach(held.indices, id: \.self) { h in
                                 let w = held[h]

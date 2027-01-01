@@ -10,8 +10,16 @@ import CarLyricsCore
 /// The coordinator polls `sampleNow()` every tick; change notifications only timestamp `changedAt`.
 @MainActor
 final class AppleMusicSource {
+    /// Shared Core Image context (`CIContext` is thread-safe; `.cacheIntermediates: false` keeps RAM low).
+    nonisolated static let sharedCIContext = CIContext(options: [.cacheIntermediates: false])
+    private nonisolated static let sRGBColorSpace = CGColorSpace(name: CGColorSpace.sRGB)
+
     private let player = MPMusicPlayerController.systemMusicPlayer
     private var started = false
+
+    /// Called immediately when Music reports a track or play-state change so the coordinator
+    /// wakes up without waiting for its adaptive idle/paused sleep to finish.
+    var onPlaybackChanged: (() -> Void)?
 
     func start() {
         MPMediaLibrary.requestAuthorization { _ in }
@@ -22,7 +30,10 @@ final class AppleMusicSource {
         player.beginGeneratingPlaybackNotifications()
         for name in [Notification.Name.MPMusicPlayerControllerPlaybackStateDidChange, .MPMusicPlayerControllerNowPlayingItemDidChange] {
             _ = NotificationCenter.default.addObserver(forName: name, object: player, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.changedAt = Date() }
+                MainActor.assumeIsolated {
+                    self?.changedAt = Date()
+                    self?.onPlaybackChanged?()
+                }
             }
         }
     }
@@ -38,18 +49,18 @@ final class AppleMusicSource {
     }
 
     /// Average colour of an image (Apple Music's art here, Spotify's downloaded art in the coordinator).
-    static func averageColor(_ image: UIImage) -> LyricsActivityAttributes.RGB? {
+    nonisolated static func averageColor(_ image: UIImage) -> LyricsActivityAttributes.RGB? {
         guard let input = CIImage(image: image) else { return nil }
         let average = input.applyingFilter("CIAreaAverage", parameters: [kCIInputExtentKey: CIVector(cgRect: input.extent)])
         var pixel = [UInt8](repeating: 0, count: 4)
-        CIContext().render(average, toBitmap: &pixel, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
-                           format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+        sharedCIContext.render(average, toBitmap: &pixel, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+                               format: .RGBA8, colorSpace: sRGBColorSpace)
         return .init(r: Double(pixel[0]) / 255, g: Double(pixel[1]) / 255, b: Double(pixel[2]) / 255)
     }
 
-    /// Now-playing artwork for the lyrics screen's background and header.
+    /// Now-playing artwork for the lyrics screen's background (160px blur) and 52pt header (156px @3x).
     func artworkImage() -> UIImage? {
-        player.nowPlayingItem?.artwork?.image(at: CGSize(width: 600, height: 600))
+        player.nowPlayingItem?.artwork?.image(at: CGSize(width: 240, height: 240))
     }
 
     /// Jump playback (tapping a lyric line, as in Apple Music's own lyrics view).

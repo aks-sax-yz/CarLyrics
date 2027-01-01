@@ -15,9 +15,11 @@ enum LyricFit {
     /// next line. A line with no next one (the song's last) is given ~12 characters a second.
     static func split(_ lines: [Line], width: CGFloat, font: UIFont, rows: Int) -> [Line] {
         guard width > 0 else { return lines }
+        let attrs: [NSAttributedString.Key: Any] = [.font: font]
         var out: [Line] = []
+        out.reserveCapacity(lines.count)
         for (i, line) in lines.enumerated() {
-            let parts = parts(of: line.text, width: width, font: font, rows: rows)
+            let parts = parts(of: line.text, width: width, attrs: attrs, rows: rows)
             guard parts.count > 1 else { out.append(line); continue }
             if let words = line.words {
                 // Word-timed: each part starts with its first word and keeps its words' times.
@@ -45,16 +47,31 @@ enum LyricFit {
     /// Word-wraps the way Text does (greedy, at spaces), then takes `rows` rows per part.
     /// ponytail: a single word wider than the row still wraps mid-word in Text; lyrics don't have those.
     static func parts(of text: String, width: CGFloat, font: UIFont, rows: Int) -> [String] {
+        parts(of: text, width: width, attrs: [.font: font], rows: rows)
+    }
+
+    private static func parts(of text: String, width: CGFloat, attrs: [NSAttributedString.Key: Any], rows: Int) -> [String] {
+        guard !text.isEmpty else { return [] }
         let room = width * 0.95 // NSString's measure and SwiftUI's wrap differ by a point or two
+        // Fast path: most lyric lines fit on a single row without splitting or per-word measurements.
+        if !text.contains("  "), (text as NSString).size(withAttributes: attrs).width <= room {
+            return [text]
+        }
         var wrapped: [String] = []
         for word in text.split(separator: " ") {
-            if let last = wrapped.last, measure(last + " " + word, font) <= room {
-                wrapped[wrapped.count - 1] = last + " " + word
-            } else {
-                wrapped.append(String(word))
+            if let last = wrapped.last {
+                let candidate = last + " " + word
+                if (candidate as NSString).size(withAttributes: attrs).width <= room {
+                    wrapped[wrapped.count - 1] = candidate
+                    continue
+                }
             }
+            wrapped.append(String(word))
         }
         let rows = max(rows, 1)
+        guard wrapped.count > rows else {
+            return wrapped.isEmpty ? [] : [wrapped.joined(separator: " ")]
+        }
         return stride(from: 0, to: wrapped.count, by: rows).map {
             wrapped[$0..<min($0 + rows, wrapped.count)].joined(separator: " ")
         }
@@ -62,10 +79,6 @@ enum LyricFit {
 
     /// Rows of `font` that fit in `height`.
     static func rows(in height: CGFloat, font: UIFont) -> Int { max(1, Int(height / font.lineHeight)) }
-
-    private static func measure(_ text: String, _ font: UIFont) -> CGFloat {
-        (text as NSString).size(withAttributes: [.font: font]).width
-    }
 
     /// During line i, the line `offset` places ahead ("" past the end): the read-ahead rows.
     static func ahead(_ lines: [Line], by offset: Int) -> [Line] {

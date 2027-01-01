@@ -11,12 +11,14 @@ public enum LyricsAlign {
     /// ponytail: a fixed dead zone; learn each source's own lead if real copies turn out closer than 0.7s.
     public static func offsetMs(apple: TimedLyrics, own: TimedLyrics) -> Int? {
         guard apple.isSynced, own.isSynced else { return nil }
+        let ownSets = own.lines.map { Set(Self.words($0.text)) }
         var diffs: [Int] = []
         var next = 0
         for line in apple.lines {
             let words = Self.words(line.text)
             guard words.count >= 3 else { continue } // "Ooh", "Yeah": too common to pair safely
-            for k in next..<min(next + 6, own.lines.count) where similar(words, Self.words(own.lines[k].text)) {
+            let appleSet = Set(words)
+            for k in next..<min(next + 6, own.lines.count) where similar(appleSet, ownSets[k]) {
                 diffs.append(own.lines[k].timeMs - line.timeMs)
                 next = k + 1
                 break
@@ -34,8 +36,10 @@ public enum LyricsAlign {
     }
 
     /// Mostly the same words (Jaccard ≥ 0.8): sources differ in a comma, a "(yeah)" or a spelling.
-    private static func similar(_ a: [String], _ b: [String]) -> Bool {
-        let x = Set(a), y = Set(b)
-        return !y.isEmpty && Double(x.intersection(y).count) / Double(x.union(y).count) >= 0.8
+    private static func similar(_ x: Set<String>, _ y: Set<String>) -> Bool {
+        guard !y.isEmpty else { return false }
+        let inter = x.intersection(y).count
+        let union = x.count + y.count - inter
+        return union > 0 && Double(inter) / Double(union) >= 0.8
     }
 }

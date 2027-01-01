@@ -150,4 +150,16 @@ final class LyricsStoreTests: XCTestCase {
         XCTAssertFalse(a.isDifferentSong(from: a))
         XCTAssertTrue(a.isDifferentSong(from: nil))
     }
+
+    func testSpatialLyricOffsetParsing() {
+        var lyrics = TimedLyrics(lines: [], isSynced: true)
+        lyrics.source = "apple syllable id=1 leadingSilence=0ms lyricOffset[spatial]=1115ms"
+        XCTAssertEqual(lyrics.spatialLyricOffsetMs, 1115)
+        lyrics.source = "lyricOffset[spatial]=-250ms"
+        XCTAssertEqual(lyrics.spatialLyricOffsetMs, -250)
+        lyrics.source = "lyricOffset[stereo]=100ms"
+        XCTAssertNil(lyrics.spatialLyricOffsetMs)
+        lyrics.source = "lyricOffset[spatial]=abcms"
+        XCTAssertNil(lyrics.spatialLyricOffsetMs)
+    }
 }

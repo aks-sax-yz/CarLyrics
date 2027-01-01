@@ -16,10 +16,19 @@ public struct LyricsStore: Sendable {
         return LyricsStore(directory: base.appendingPathComponent("CarLyricsCache", isDirectory: true))
     }
 
+    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+
     /// SHA256 of the key: filesystem-safe and identical across launches. (`hashValue` is seeded
     /// per process, which made every relaunch miss the cache.)
     func fileURL(for key: String) -> URL {
-        let hex = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
+        let digest = SHA256.hash(data: Data(key.utf8))
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(64)
+        for b in digest {
+            bytes.append(Self.hexDigits[Int(b >> 4)])
+            bytes.append(Self.hexDigits[Int(b & 0x0F)])
+        }
+        let hex = String(decoding: bytes, as: UTF8.self)
         return directory.appendingPathComponent("\(hex).json")
     }
 
@@ -27,18 +36,23 @@ public struct LyricsStore: Sendable {
     /// clock (the file's modification date is the "last played" stamp). The folder is in Caches, so
     /// iOS may still clear it under storage pressure.
     static let lifetime: TimeInterval = 30 * 24 * 60 * 60
+    /// Avoid redundant filesystem metadata writes when the same song is played multiple times within an hour.
+    private static let renewInterval: TimeInterval = 60 * 60
 
     public func load(key: String, now: Date = Date()) -> TimedLyrics? {
         let url = fileURL(for: key)
         let fm = FileManager.default
         guard let modified = (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date else { return nil }
-        if now.timeIntervalSince(modified) > Self.lifetime {
+        let age = now.timeIntervalSince(modified)
+        if age > Self.lifetime {
             try? fm.removeItem(at: url)
             return nil
         }
         guard let data = try? Data(contentsOf: url),
               let lyrics = try? JSONDecoder().decode(TimedLyrics.self, from: data) else { return nil }
-        try? fm.setAttributes([.modificationDate: now], ofItemAtPath: url.path) // played again: 30 more days
+        if age > Self.renewInterval {
+            try? fm.setAttributes([.modificationDate: now], ofItemAtPath: url.path) // played again: 30 more days
+        }
         return lyrics
     }
 

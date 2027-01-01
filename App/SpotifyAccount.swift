@@ -44,14 +44,18 @@ final class SpotifyAccount: NSObject, ObservableObject, WKScriptMessageHandler {
     private var activeConnectionID: String?
     private var activeDeviceID: String?
     private var trackCache: [String: NowPlayingTrack] = [:]
+    private var trackCacheOrder: [String] = []
     private var pendingResolveToken = UUID()
     private var lastDealerPush = Date.distantPast
     private var lastStateSync = Date.distantPast
     private var nextAllowedCall = Date.distantPast
     private var lastLoggedError: String?
 
+    private static let jsonEncoder = JSONEncoder()
+    private static let jsonDecoder = JSONDecoder()
+
     private var tokens: SpotifyLyrics.Tokens? {
-        didSet { Keychain.set(tokens.flatMap { try? JSONEncoder().encode($0) }, Self.keychainService) }
+        didSet { Keychain.set(tokens.flatMap { try? Self.jsonEncoder.encode($0) }, Self.keychainService) }
     }
     private let deviceID: String
     private var running = false
@@ -123,7 +127,7 @@ final class SpotifyAccount: NSObject, ObservableObject, WKScriptMessageHandler {
             deviceID = fresh
         }
         super.init()
-        tokens = Keychain.data(Self.keychainService).flatMap { try? JSONDecoder().decode(SpotifyLyrics.Tokens.self, from: $0) }
+        tokens = Keychain.data(Self.keychainService).flatMap { try? Self.jsonDecoder.decode(SpotifyLyrics.Tokens.self, from: $0) }
         isLoggedIn = tokens != nil
         if isLoggedIn { setMode(.connecting) }
     }
@@ -143,6 +147,18 @@ final class SpotifyAccount: NSObject, ObservableObject, WKScriptMessageHandler {
             startDealer()
             scheduleProactiveRefresh()
         }
+    }
+
+    /// Cleanly suspend the Dealer WebSocket and background timers while backgrounded off CarPlay
+    /// (zero sockets, zero keep-alive pings, zero network wakeups). Resumes immediately on `start()`.
+    func pauseRealtime() {
+        guard running else { return }
+        running = false
+        stopDealer()
+        proactiveRefreshTask?.cancel()
+        proactiveRefreshTask = nil
+        mediaTriggerTask?.cancel()
+        mediaTriggerTask = nil
     }
 
     func stop() {
@@ -535,7 +551,13 @@ final class SpotifyAccount: NSObject, ObservableObject, WKScriptMessageHandler {
                     )
                 }
                 guard self.pendingResolveToken == token else { return }
-                if self.trackCache.count > 100 { self.trackCache.removeAll() }
+                if self.trackCache[pending.trackID] == nil {
+                    self.trackCacheOrder.append(pending.trackID)
+                    if self.trackCacheOrder.count > 100 {
+                        let evicted = self.trackCacheOrder.removeFirst()
+                        self.trackCache.removeValue(forKey: evicted)
+                    }
+                }
                 self.trackCache[pending.trackID] = track
                 let state = PlaybackState(
                     track: track,

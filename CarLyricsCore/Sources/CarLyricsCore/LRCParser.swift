@@ -14,21 +14,27 @@ public enum LRCParser {
         var lines: [LyricsLine] = []
 
         for rawLine in raw.split(whereSeparator: \.isNewline) {
-            let line = String(rawLine)
-
             // Offset ID tag: [offset:+250] / [offset:-100]
-            if let offset = idTagValue(in: line, key: "offset"), let v = Int(offset.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "+", with: "")) {
+            if rawLine.contains("offset:"),
+               let offset = idTagValue(in: String(rawLine), key: "offset"),
+               let v = Int(offset.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "+", with: "")) {
                 offsetMs = v
                 continue
             }
 
-            let stamps = timeStamps(in: line)
+            let (stamps, rest) = scanTimeTags(in: rawLine)
             guard !stamps.isEmpty else { continue } // skip pure ID tags / blank lines
 
-            // Text is whatever follows the final leading time tag.
-            let text = textAfterTimeTags(line)
-            let words = enhancedWords(in: text)
-            let cleanText = strippingWordTags(text).trimmingCharacters(in: .whitespaces)
+            let words: [LyricsLine.Word]
+            let cleanText: String
+            if rest.contains("<") {
+                let text = String(rest)
+                words = enhancedWords(in: text)
+                cleanText = strippingWordTags(text).trimmingCharacters(in: .whitespaces)
+            } else {
+                words = []
+                cleanText = rest.trimmingCharacters(in: .whitespaces)
+            }
 
             // One LyricsLine per time stamp (handles repeated-line stamps).
             for ms in stamps {
@@ -51,13 +57,13 @@ public enum LRCParser {
 
     // MARK: - Time tag scanning
 
-    /// Extract leading `[mm:ss.xx]` / `[mm:ss.xxx]` / `[mm:ss]` time stamps (ms).
-    static func timeStamps(in line: String) -> [Int] {
+    /// Single-pass scan for leading `[mm:ss.xx]` time tags and the remaining text slice.
+    private static func scanTimeTags(in line: Substring) -> (stamps: [Int], rest: Substring) {
         var result: [Int] = []
         var idx = line.startIndex
         while idx < line.endIndex, line[idx] == "[" {
             guard let close = line[idx...].firstIndex(of: "]") else { break }
-            let inner = String(line[line.index(after: idx)..<close])
+            let inner = line[line.index(after: idx)..<close]
             if let ms = parseTime(inner) {
                 result.append(ms)
             } else {
@@ -66,40 +72,44 @@ public enum LRCParser {
             }
             idx = line.index(after: close)
         }
-        return result
+        return (result, line[idx...])
+    }
+
+    /// Extract leading `[mm:ss.xx]` / `[mm:ss.xxx]` / `[mm:ss]` time stamps (ms).
+    static func timeStamps(in line: String) -> [Int] {
+        scanTimeTags(in: line[...]).stamps
     }
 
     /// Parse `mm:ss.xx`, `mm:ss.xxx`, or `mm:ss` into milliseconds. Nil if not a time.
     static func parseTime(_ s: String) -> Int? {
-        let parts = s.split(separator: ":")
-        guard parts.count == 2, let minutes = Int(parts[0]) else { return nil }
-        let secPart = parts[1]
-        let secFrac = secPart.split(separator: ".")
-        guard let seconds = Int(secFrac[0]) else { return nil }
-        var frac = 0
-        if secFrac.count == 2 {
-            let f = String(secFrac[1])
-            guard let fv = Int(f) else { return nil }
-            // Normalize centiseconds/milliseconds by digit count.
-            switch f.count {
+        parseTime(s[...])
+    }
+
+    private static func parseTime(_ s: Substring) -> Int? {
+        guard let colon = s.firstIndex(of: ":") else { return nil }
+        guard let minutes = Int(s[..<colon]) else { return nil }
+        let secPart = s[s.index(after: colon)...]
+        guard !secPart.contains(":") else { return nil }
+        if let dot = secPart.firstIndex(of: ".") {
+            let secSlice = secPart[..<dot]
+            let fracSlice = secPart[secPart.index(after: dot)...]
+            guard !fracSlice.contains("."), let seconds = Int(secSlice), let fv = Int(fracSlice) else { return nil }
+            let frac: Int
+            switch fracSlice.count {
             case 1: frac = fv * 100
             case 2: frac = fv * 10
             default: frac = fv // 3+ digits treated as ms
             }
+            return (minutes * 60 + seconds) * 1000 + frac
+        } else {
+            guard let seconds = Int(secPart) else { return nil }
+            return (minutes * 60 + seconds) * 1000
         }
-        return (minutes * 60 + seconds) * 1000 + frac
     }
 
     /// Everything after the leading run of `[...]` time tags.
     static func textAfterTimeTags(_ line: String) -> String {
-        var idx = line.startIndex
-        while idx < line.endIndex, line[idx] == "[" {
-            guard let close = line[idx...].firstIndex(of: "]") else { break }
-            let inner = String(line[line.index(after: idx)..<close])
-            guard parseTime(inner) != nil else { break }
-            idx = line.index(after: close)
-        }
-        return String(line[idx...])
+        String(scanTimeTags(in: line[...]).rest)
     }
 
     // MARK: - ID tags

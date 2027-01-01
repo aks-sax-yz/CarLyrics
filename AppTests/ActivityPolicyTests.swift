@@ -67,6 +67,61 @@ final class ActivityPolicyTests: XCTestCase {
         XCTAssertTrue(NowPlayingCoordinator.shouldShowLiveActivity(carPlayOnly: false, isCarPlayConnected: false))
     }
 
+    func testBackgroundPausePolicyOnlyPausesWhenBackgroundedAndLiveActivityDisallowed() {
+        XCTAssertTrue(NowPlayingCoordinator.shouldPauseForBackground(isInBackground: true, allowsLiveActivity: false))
+        XCTAssertFalse(NowPlayingCoordinator.shouldPauseForBackground(isInBackground: true, allowsLiveActivity: true))
+        XCTAssertFalse(NowPlayingCoordinator.shouldPauseForBackground(isInBackground: false, allowsLiveActivity: false))
+        XCTAssertFalse(NowPlayingCoordinator.shouldPauseForBackground(isInBackground: false, allowsLiveActivity: true))
+    }
+
+    func testAdaptiveTickDelaySleepsLongerWhenPausedOrIdleAndRespectsSlidesAndRetries() {
+        // Playing normally: 1s
+        XCTAssertEqual(NowPlayingCoordinator.tickDelay(
+            isPlaying: true, hasTrack: true, missCount: 0, slides: false,
+            nextSlideIn: nil, nextProbeIn: nil, updateTestActive: false, youTubeNeedsFastTick: false, retryIn: nil
+        ), 1, accuracy: 0.001)
+        // Playing in slide mode with next line in 0.28s: wakes exactly on schedule
+        XCTAssertEqual(NowPlayingCoordinator.tickDelay(
+            isPlaying: true, hasTrack: true, missCount: 0, slides: true,
+            nextSlideIn: 0.28, nextProbeIn: nil, updateTestActive: false, youTubeNeedsFastTick: false, retryIn: nil
+        ), 0.28, accuracy: 0.001)
+        // Playing in slide mode clamps very short delays to 50ms
+        XCTAssertEqual(NowPlayingCoordinator.tickDelay(
+            isPlaying: true, hasTrack: true, missCount: 0, slides: true,
+            nextSlideIn: 0.01, nextProbeIn: nil, updateTestActive: false, youTubeNeedsFastTick: false, retryIn: nil
+        ), 0.05, accuracy: 0.001)
+        // Paused with a track: backs off to 5s
+        XCTAssertEqual(NowPlayingCoordinator.tickDelay(
+            isPlaying: false, hasTrack: true, missCount: 0, slides: false,
+            nextSlideIn: nil, nextProbeIn: nil, updateTestActive: false, youTubeNeedsFastTick: false, retryIn: nil
+        ), 5, accuracy: 0.001)
+        // Idle (no track): backs off to 10s
+        XCTAssertEqual(NowPlayingCoordinator.tickDelay(
+            isPlaying: false, hasTrack: false, missCount: 3, slides: false,
+            nextSlideIn: nil, nextProbeIn: nil, updateTestActive: false, youTubeNeedsFastTick: false, retryIn: nil
+        ), 10, accuracy: 0.001)
+        // Track-change miss debounce (missCount 1..2): stays at 1s
+        XCTAssertEqual(NowPlayingCoordinator.tickDelay(
+            isPlaying: false, hasTrack: true, missCount: 1, slides: false,
+            nextSlideIn: nil, nextProbeIn: nil, updateTestActive: false, youTubeNeedsFastTick: false, retryIn: nil
+        ), 1, accuracy: 0.001)
+        // YouTube Music burst / settle active: stays at 1s even when not playing
+        XCTAssertEqual(NowPlayingCoordinator.tickDelay(
+            isPlaying: false, hasTrack: false, missCount: 0, slides: false,
+            nextSlideIn: nil, nextProbeIn: nil, updateTestActive: false, youTubeNeedsFastTick: true, retryIn: nil
+        ), 1, accuracy: 0.001)
+        // Pending lyrics retry caps paused/idle sleep so retry isn't delayed
+        XCTAssertEqual(NowPlayingCoordinator.tickDelay(
+            isPlaying: false, hasTrack: true, missCount: 0, slides: false,
+            nextSlideIn: nil, nextProbeIn: nil, updateTestActive: false, youTubeNeedsFastTick: false, retryIn: 2.2
+        ), 2.2, accuracy: 0.001)
+        // Update test always runs at 1s
+        XCTAssertEqual(NowPlayingCoordinator.tickDelay(
+            isPlaying: false, hasTrack: false, missCount: 3, slides: false,
+            nextSlideIn: nil, nextProbeIn: nil, updateTestActive: true, youTubeNeedsFastTick: false, retryIn: nil
+        ), 1, accuracy: 0.001)
+    }
+
     func testSongStartStaysSteadyThroughJitterButFollowsSeeks() {
         let anchor = Date(timeIntervalSince1970: 1_000)
         // Per-tick jitter keeps the old anchor, so the live timer doesn't force a push per tick.

@@ -186,7 +186,7 @@ public enum AppleMusicLyrics {
     /// The web player's developer token (`kid: WebPlayKid`), from its script bundle. No sign-in needed.
     public static func fetchDeveloperToken(session: URLSession = .shared) async throws -> String {
         let page = try await text(URL(string: "https://music.apple.com/us/browse")!, session)
-        let scripts = matches(#"/assets/index[^"'\s]*\.js"#, in: page)
+        let scripts = page.matches(of: #/\/assets\/index[^"'\s]*\.js/#).map { String($0.output) }
         for path in Set(scripts) {
             if let token = developerToken(inScript: try await text(URL(string: "https://music.apple.com" + path)!, session)) {
                 return token
@@ -197,12 +197,15 @@ public enum AppleMusicLyrics {
 
     /// The first unexpired JWT in `js` whose header says `kid: WebPlayKid`.
     public static func developerToken(inScript js: String, now: Date = Date()) -> String? {
-        matches(#"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"#, in: js).first { jwt in
+        for match in js.matches(of: #/eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/#) {
+            let jwt = String(match.output)
             let parts = jwt.split(separator: ".").map(String.init)
-            guard let header = json(parts[0]), header["kid"] as? String == "WebPlayKid" else { return false }
+            guard parts.count == 3,
+                  let header = json(parts[0]), header["kid"] as? String == "WebPlayKid" else { continue }
             let exp = (json(parts[1])?["exp"] as? Double).map(Date.init(timeIntervalSince1970:)) ?? .distantFuture
-            return exp > now
+            if exp > now { return jwt }
         }
+        return nil
     }
 
     /// When a JWT expires (to refresh the developer token ahead of time).
@@ -216,11 +219,6 @@ public enum AppleMusicLyrics {
         var s = base64URL.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
         s += String(repeating: "=", count: (4 - s.count % 4) % 4)
         return Data(base64Encoded: s).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-    }
-
-    private static func matches(_ pattern: String, in s: String) -> [String] {
-        let re = try! NSRegularExpression(pattern: pattern)
-        return re.matches(in: s, range: NSRange(s.startIndex..., in: s)).compactMap { Range($0.range, in: s).map { String(s[$0]) } }
     }
 
     private static func text(_ url: URL, _ session: URLSession) async throws -> String {

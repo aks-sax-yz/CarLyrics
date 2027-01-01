@@ -124,8 +124,12 @@ public struct TimedLyrics: Equatable, Codable, Sendable {
     /// notes in `source` ("lyricOffset[spatial]=1115ms"). Positive = lyrics belong later. Blinding
     /// Lights: +1115ms, so on Atmos its stereo-timed words were a second early (Akshat, 2026-11-25).
     public var spatialLyricOffsetMs: Int? {
-        guard let source, let r = source.range(of: #"lyricOffset\[spatial\]=(-?\d+)ms"#, options: .regularExpression) else { return nil }
-        return Int(source[r].dropFirst("lyricOffset[spatial]=".count).dropLast(2))
+        guard let source else { return nil }
+        let prefix = "lyricOffset[spatial]="
+        guard let startRange = source.range(of: prefix) else { return nil }
+        let after = source[startRange.upperBound...]
+        guard let msRange = after.range(of: "ms") else { return nil }
+        return Int(after[..<msRange.lowerBound])
     }
 }
 

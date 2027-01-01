@@ -57,9 +57,15 @@ final class LiveActivityController {
     private static let staleInterval: TimeInterval = 20
     private static let attemptsKey = "diagnostics.activityUpdateAttempts"
     private static let lastAttemptKey = "diagnostics.lastActivityUpdateAttempt"
+    private static let jsonEncoder = JSONEncoder()
 
-    var updateAttempts: Int { UserDefaults.standard.integer(forKey: Self.attemptsKey) }
-    var lastUpdateAttempt: Date? { UserDefaults.standard.object(forKey: Self.lastAttemptKey) as? Date }
+    private(set) var updateAttempts: Int
+    private(set) var lastUpdateAttempt: Date?
+
+    init() {
+        updateAttempts = UserDefaults.standard.integer(forKey: Self.attemptsKey)
+        lastUpdateAttempt = UserDefaults.standard.object(forKey: Self.lastAttemptKey) as? Date
+    }
 
     /// One line for the in-app diagnostics and the event log, e.g. `active a1b2c3 sys=ok n=1 max=0.1s`.
     /// When the widget looks frozen: `sys=ok` + `active` → iOS accepted the update but didn't draw
@@ -118,10 +124,11 @@ final class LiveActivityController {
     /// `update()` carries the new title/artist/lines — because a backgrounded app can update an
     /// activity but CANNOT start one, so re-requesting on song change would drop the widget on
     /// CarPlay. Recreate only when it's genuinely gone (that request succeeds only in foreground).
-    func ensureActivity(songId: String, initial: LyricsActivityAttributes.ContentState) async {
+    @discardableResult
+    func ensureActivity(songId: String, initial: LyricsActivityAttributes.ContentState) async -> Bool {
         reconcile()
-        if let box, box.isLive { return }
-        guard areActivitiesEnabled else { return }
+        if let box, box.isLive { return false }
+        guard areActivitiesEnabled else { return false }
         do {
             let now = Date()
             let activity = try Activity.request(
@@ -141,6 +148,7 @@ final class LiveActivityController {
             lastRequestError = nil
             EventLog.log("activity \(fresh.shortID) requested")
             observe(fresh)
+            return true
         } catch {
             box = nil
             let message = "\(error)"
@@ -148,6 +156,7 @@ final class LiveActivityController {
                 lastRequestError = message
                 EventLog.log("activity request failed: \(message)")
             }
+            return false
         }
     }
 
@@ -171,13 +180,16 @@ final class LiveActivityController {
         await old.end()
     }
 
-    func update(_ state: LyricsActivityAttributes.ContentState) async {
+    /// Returns true if a push was actually sent (state differed and activity was live).
+    @discardableResult
+    func update(_ state: LyricsActivityAttributes.ContentState, encodedBytes: Int? = nil) async -> Bool {
         let now = Date()
         guard let box, box.isLive,
               Self.shouldPush(state: state, lastState: lastState)
-        else { return }
+        else { return false }
         recordAttempt(at: now)
-        let what = Self.describe(state, comparedTo: lastState)
+        let bytes = encodedBytes ?? (try? Self.jsonEncoder.encode(state).count) ?? -1
+        let what = Self.describe(state, comparedTo: lastState, encodedBytes: bytes)
         await box.update(content(for: state, now: now))
         let took = Date().timeIntervalSince(now)
         maxPushLatency = max(maxPushLatency, took)
@@ -192,12 +204,14 @@ final class LiveActivityController {
             EventLog.log("activity \(box.shortID) system copy \(accepted ? "caught up" : "fell BEHIND our pushes")")
         }
         systemHasLatest = accepted
+        return true
     }
 
     /// One-line summary of a push for the log: why it differs from the last one, which lyric window
     /// it carries and until when, and its encoded size (ActivityKit's limit is 4KB).
     nonisolated static func describe(_ state: LyricsActivityAttributes.ContentState,
-                                     comparedTo old: LyricsActivityAttributes.ContentState?) -> String {
+                                     comparedTo old: LyricsActivityAttributes.ContentState?,
+                                     encodedBytes: Int? = nil) -> String {
         var why: [String] = []
         if old == nil { why.append("first") }
         if state.title != old?.title { why.append("song") }
@@ -209,7 +223,7 @@ final class LiveActivityController {
         if state.probe != nil, state.probe != old?.probe { why.append("probe") }
         let lines = state.lines ?? []
         let until = lines.last.map { " until=\($0.at.formatted(date: .omitted, time: .standard))" } ?? ""
-        let bytes = (try? JSONEncoder().encode(state).count) ?? -1
+        let bytes = encodedBytes ?? (try? JSONEncoder().encode(state).count) ?? -1
         return "[\(why.joined(separator: ","))] \"\(state.title)\" lines=\(lines.count)\(until) bytes=\(bytes)"
     }
 
@@ -230,6 +244,8 @@ final class LiveActivityController {
     }
 
     func resetDiagnostics() {
+        updateAttempts = 0
+        lastUpdateAttempt = nil
         UserDefaults.standard.removeObject(forKey: Self.attemptsKey)
         UserDefaults.standard.removeObject(forKey: Self.lastAttemptKey)
     }
@@ -245,7 +261,9 @@ final class LiveActivityController {
     }
 
     private func recordAttempt(at date: Date) {
-        UserDefaults.standard.set(updateAttempts + 1, forKey: Self.attemptsKey)
+        updateAttempts += 1
+        lastUpdateAttempt = date
+        UserDefaults.standard.set(updateAttempts, forKey: Self.attemptsKey)
         UserDefaults.standard.set(date, forKey: Self.lastAttemptKey)
     }
 }
