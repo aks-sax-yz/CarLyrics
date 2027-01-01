@@ -97,11 +97,12 @@ final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
         lastLocationUpdate: Date?,
         now: Date
     ) -> Bool {
-        guard authorization == .authorizedWhenInUse || authorization == .authorizedAlways,
-              hasBackgroundSession,
-              let lastLocationUpdate
-        else { return false }
-        return now.timeIntervalSince(lastLocationUpdate) <= 60
+        guard let lastLocationUpdate, now.timeIntervalSince(lastLocationUpdate) <= 60 else { return false }
+        switch authorization {
+        case .authorizedAlways: return true
+        case .authorizedWhenInUse: return hasBackgroundSession
+        default: return false
+        }
     }
 
     override init() {
@@ -144,12 +145,19 @@ final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
     }
 
     private func startLocationUpdatesIfAuthorized() {
-        guard isRunning,
-              manager.authorizationStatus == .authorizedWhenInUse ||
-              manager.authorizationStatus == .authorizedAlways
-        else { return }
-        if backgroundSession == nil {
-            backgroundSession = CLBackgroundActivitySession()
+        guard isRunning else { return }
+        let auth = manager.authorizationStatus
+        guard auth == .authorizedWhenInUse || auth == .authorizedAlways else { return }
+        if auth == .authorizedWhenInUse {
+            if backgroundSession == nil {
+                backgroundSession = CLBackgroundActivitySession()
+            }
+        } else {
+            // Always authorization already sustains background updates without CLBackgroundActivitySession
+            // (which forces the blue Dynamic Island pill and can orphan it across app updates).
+            backgroundSession?.invalidate()
+            backgroundSession = nil
+            manager.showsBackgroundLocationIndicator = false
         }
         manager.allowsBackgroundLocationUpdates = true
         manager.startUpdatingLocation()
