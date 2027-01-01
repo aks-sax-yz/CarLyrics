@@ -60,6 +60,13 @@ final class ActivityPolicyTests: XCTestCase {
         XCTAssertFalse(NowPlayingCoordinator.shouldEndActivity(wasCarPlayConnected: true, isCarPlayConnected: true))
     }
 
+    func testCarPlayOnlySuppressesLiveActivityOffCarPlayExceptDuringIntentGrace() {
+        XCTAssertFalse(NowPlayingCoordinator.shouldShowLiveActivity(carPlayOnly: true, isCarPlayConnected: false))
+        XCTAssertTrue(NowPlayingCoordinator.shouldShowLiveActivity(carPlayOnly: true, isCarPlayConnected: true))
+        XCTAssertTrue(NowPlayingCoordinator.shouldShowLiveActivity(carPlayOnly: true, isCarPlayConnected: false, inIntentGrace: true))
+        XCTAssertTrue(NowPlayingCoordinator.shouldShowLiveActivity(carPlayOnly: false, isCarPlayConnected: false))
+    }
+
     func testSongStartStaysSteadyThroughJitterButFollowsSeeks() {
         let anchor = Date(timeIntervalSince1970: 1_000)
         // Per-tick jitter keeps the old anchor, so the live timer doesn't force a push per tick.

@@ -1,13 +1,11 @@
 import SwiftUI
 import AppIntents
-import AuthenticationServices
 import CarLyricsCore
 
 /// Settings sheet: a grouped iOS form. The lyrics screen stays free of controls.
 struct SettingsView: View {
     @EnvironmentObject var coordinator: NowPlayingCoordinator
     @Environment(\.dismiss) private var dismiss
-    @State private var spotifyError: String?
 
     var body: some View {
         NavigationStack {
@@ -47,11 +45,12 @@ struct SettingsView: View {
                     Picker("Line Transition", selection: $coordinator.lineTransition) {
                         ForEach(LyricsActivityAttributes.Transition.allCases) { Text($0.label).tag($0) }
                     }
+                    Toggle("Only on CarPlay", isOn: $coordinator.carPlayOnly)
                     Toggle("Progress Bar on CarPlay", isOn: $coordinator.carPlayProgress)
                 } header: {
                     Text("Live Activity")
                 } footer: {
-                    Text("Album uses the artwork's color in Apple Music and falls back to the color above. Text turns black or white to stay readable. Karaoke 2 also slides each line up, on CarPlay too, where it can land late. Morph animates each change but can lag on CarPlay. With the progress bar on, CarPlay lyrics are a little smaller so it fits.")
+                    Text("With Only on CarPlay on, the lyrics widget and Dynamic Island appear only while CarPlay is connected (lyrics inside the app still work anytime). Album uses the artwork's color in Apple Music and falls back to the color above. With the progress bar on, CarPlay lyrics are a little smaller so it fits.")
                 }
 
                 Section {
@@ -67,12 +66,12 @@ struct SettingsView: View {
                 } header: {
                     Text("Shortcuts")
                 } footer: {
-                    Text("In Shortcuts › Automation, add CarPlay › Connects → Start Car Lyrics and CarPlay › Disconnects → Stop Car Lyrics. If the lyrics get stuck while driving, say \u{201C}Car Lyrics froze\u{201D} to Siri to mark it in the log.")
+                    Text("App Shortcuts shows Car Lyrics's built-in actions in Shortcuts (they're already available automatically — nothing to save). To launch lyrics in the car, open Shortcuts › Automation › + › CarPlay › Connects → Start Car Lyrics (and Disconnects → Stop Car Lyrics). Say \u{201C}Car Lyrics froze\u{201D} to Siri if the widget gets stuck.")
                 }
 
                 AppleMusicLyricsSection(account: coordinator.appleAccount)
 
-                spotifySection
+                SpotifySection(account: coordinator.spotify)
                 YouTubeMusicSection(source: coordinator.youTube)
 
                 Section {
@@ -97,42 +96,6 @@ struct SettingsView: View {
                 coordinator.solidColor = .init(r: min(max(r, 0), 1), g: min(max(g, 0), 1), b: min(max(b, 0), 1))
             }
         )
-    }
-
-    private func connectSpotify() {
-        Task {
-            do {
-                try await coordinator.spotify.login()
-                spotifyError = nil
-            } catch ASWebAuthenticationSessionError.canceledLogin {
-                spotifyError = nil // closed the sheet: not an error
-            } catch {
-                spotifyError = "Spotify login failed: \(error.localizedDescription)"
-            }
-        }
-    }
-
-    @ViewBuilder private var spotifySection: some View {
-        Section {
-            if !SpotifyConfig.isConfigured {
-                Label("Add a Spotify Client ID in SpotifyConfig to enable.", systemImage: "info.circle")
-                    .foregroundStyle(.secondary)
-            } else if coordinator.spotify.isLoggedIn {
-                if !coordinator.spotify.canSeek {
-                    // Logins from before tap-to-jump lack the playback permission; signing in again adds it.
-                    Button("Reconnect Spotify to Tap Lines") { connectSpotify() }
-                }
-                Button("Disconnect Spotify", role: .destructive) { coordinator.spotify.logout() }
-            } else {
-                Button("Connect Spotify") { connectSpotify() }
-            }
-            if let spotifyError { Text(spotifyError).foregroundStyle(.red) }
-            SpotifyLyricsRow(account: coordinator.spotifyLyrics)
-        } header: {
-            Text("Spotify")
-        } footer: {
-            Text("Connect Spotify tells Car Lyrics what's playing and lets a tapped line jump the song (Premium); it opens Safari's sign-in, so every option works there. Spotify's own lyrics need Spotify's web sign-in as well: email, an emailed code, Apple or Google. Passkeys don't work inside apps. Songs without them use LRCLIB.")
-        }
     }
 }
 
@@ -222,22 +185,39 @@ private struct YouTubeMusicSection: View {
     }
 }
 
-/// Spotify's own lyrics: a separate web sign-in (see SpotifyLyricsAccount).
-private struct SpotifyLyricsRow: View {
-    @ObservedObject var account: SpotifyLyricsAccount
+/// Single Spotify sign-in (via open.spotify.com): real-time playback detection, tap-to-seek and lyrics.
+private struct SpotifySection: View {
+    @ObservedObject var account: SpotifyAccount
     @State private var signingIn = false
 
     var body: some View {
-        if account.isConnected {
-            LabeledContent("Spotify Lyrics", value: account.status)
-            Button("Sign Out of Spotify Lyrics", role: .destructive) { Task { await account.signOut() } }
-        } else {
-            Button("Sign In for Spotify Lyrics") { signingIn = true }
-                .sheet(isPresented: $signingIn) {
-                    SignInSheet(title: "Spotify", web: account.signInPage())
-                        .onAppear { account.onSignedIn = { signingIn = false } }
+        Section {
+            if account.isLoggedIn {
+                LabeledContent("Status", value: account.status)
+                if account.connectionMode == .needsSignIn {
+                    Button("Sign In Again") {
+                        Task {
+                            await WebCookies.clear(domain: "spotify.com")
+                            signingIn = true
+                        }
+                    }
+                    .sheet(isPresented: $signingIn) { signInSheet }
                 }
+                Button("Sign Out of Spotify", role: .destructive) { Task { await account.signOut() } }
+            } else {
+                Button("Sign In to Spotify") { signingIn = true }
+                    .sheet(isPresented: $signingIn) { signInSheet }
+            }
+        } header: {
+            Text("Spotify")
+        } footer: {
+            Text("One Spotify sign-in detects what's playing in real time, lets a tapped line jump the song, and loads Spotify's lyrics (with Apple Music word-sync and LRCLIB as backups) — no Spotify Developer app needed. Email, emailed code, Apple or Google work; passkeys don't work inside apps.")
         }
+    }
+
+    private var signInSheet: some View {
+        SignInSheet(title: "Spotify", web: account.signInPage())
+            .onAppear { account.onSignedIn = { signingIn = false } }
     }
 }
 

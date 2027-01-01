@@ -66,6 +66,15 @@ final class NowPlayingCoordinator: ObservableObject {
     @Published var carPlayProgress: Bool {
         didSet { UserDefaults.standard.set(carPlayProgress, forKey: Self.carPlayProgressKey) }
     }
+    /// Only show the Live Activity / Dynamic Island widget while CarPlay is connected.
+    @Published var carPlayOnly: Bool {
+        didSet {
+            UserDefaults.standard.set(carPlayOnly, forKey: Self.carPlayOnlyKey)
+            if !allowsLiveActivity {
+                Task { await liveActivity.endAll(); refreshActivityDiagnostics() }
+            }
+        }
+    }
     /// Hide Lyrics While Driving: the lyrics give way to the song title while the car moves
     /// (speed from location), and come back when it stops.
     @Published var hideWhileDriving: Bool {
@@ -165,9 +174,8 @@ final class NowPlayingCoordinator: ObservableObject {
     }
 
     let appleMusic = AppleMusicSource()
-    let spotify = SpotifyController()
+    let spotify = SpotifyAccount()
     let appleAccount = AppleMusicAccount()
-    let spotifyLyrics = SpotifyLyricsAccount()
     let youTube = YouTubeMusicSource.shared
     private let keepAlive = BackgroundKeepAlive()
     #if targetEnvironment(simulator)
@@ -191,18 +199,19 @@ final class NowPlayingCoordinator: ObservableObject {
     private var knownSourcePlayedAt = UserDefaults.standard.object(forKey: "auto.knownSourcePlayedAt") as? Date ?? .distantPast {
         didSet { UserDefaults.standard.set(knownSourcePlayedAt, forKey: "auto.knownSourcePlayedAt") }
     }
-    private var lastSpotifyPoll: Date?
     private var spotifyAnchor: PlaybackState?
-    /// The last poll that said Spotify was playing.
-    private var spotifyPlayingAt = Date.distantPast
+    private var lastSpotifyPlaying = false
     private var spotifyStarts: [Date] = []
     private var spotifyStartsTrack: String?
     private var loopTask: Task<Void, Never>?
+    private var loopSleepTask: Task<Void, Never>?
     private var observingRoutes = false
     private var lyricsFetchToken = UUID()
     /// Set after a network/HTTP failure so the current song's lyrics are retried, not given up on.
     private var lyricsRetryAt: Date?
     private var wasInBackground = false
+    /// Grace window after `StartLyricsIntent` runs so CarPlay's `.carAudio` route has time to settle.
+    private var intentGraceUntil = Date.distantPast
     private var lastHeartbeat = Date.distantPast
     private var songStartAnchor: Date?
     private var anchorTrack: NowPlayingTrack?
@@ -213,10 +222,10 @@ final class NowPlayingCoordinator: ObservableObject {
     private static let solidColorKey = "lyrics.solidColor"
     private static let transitionKey = "lyrics.transition"
     private static let carPlayProgressKey = "lyrics.carPlayProgress"
+    private static let carPlayOnlyKey = "lyrics.carPlayOnly"
     private static let hideWhileDrivingKey = "lyrics.hideWhileDriving"
     private static let tickGapsKey = "diagnostics.tickGaps"
     private static let carPlayKey = "diagnostics.carPlayConnected"
-    private static let spotifyPollInterval: TimeInterval = 3
     private static let significantTickGap: TimeInterval = 3
     private static let maxStoredTickGaps = 8
     private static let lyricsRetryDelay: TimeInterval = 15
@@ -233,6 +242,7 @@ final class NowPlayingCoordinator: ObservableObject {
         lineTransition = UserDefaults.standard.string(forKey: Self.transitionKey)
             .flatMap(LyricsActivityAttributes.Transition.init(rawValue:)) ?? .instant
         carPlayProgress = UserDefaults.standard.object(forKey: Self.carPlayProgressKey) as? Bool ?? true
+        carPlayOnly = UserDefaults.standard.object(forKey: Self.carPlayOnlyKey) as? Bool ?? true
         hideWhileDriving = UserDefaults.standard.bool(forKey: Self.hideWhileDrivingKey)
         engine.userOffsetMs = userOffsetMs
         if let data = UserDefaults.standard.data(forKey: Self.tickGapsKey),
@@ -242,6 +252,7 @@ final class NowPlayingCoordinator: ObservableObject {
         }
         isCarPlayConnected = Self.currentRouteHasCarPlay
         liveActivity.onEndedBySystem = { [weak self] in self?.activityEndedBySystem() }
+        spotify.onPlaybackChanged = { [weak self] in self?.wakeLoop() }
         UserDefaults.standard.set(isCarPlayConnected, forKey: Self.carPlayKey)
         refreshActivityDiagnostics()
         #if targetEnvironment(simulator)
@@ -251,6 +262,7 @@ final class NowPlayingCoordinator: ObservableObject {
 
     func start() {
         appleMusic.start()
+        spotify.start()
         keepAlive.wantsSpeed = hideWhileDriving
         keepAlive.start() // location keep-alive runs in every mode
         youTube.start()
@@ -305,9 +317,18 @@ final class NowPlayingCoordinator: ObservableObject {
         loopTask = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.tick()
-                try? await Task.sleep(for: .seconds(self?.nextTickDelay ?? 1))
+                let delay = self?.nextTickDelay ?? 1
+                let sleeper = Task<Void, Never> { _ = try? await Task.sleep(for: .seconds(delay)) }
+                self?.loopSleepTask = sleeper
+                await sleeper.value
+                if self?.loopSleepTask == sleeper { self?.loopSleepTask = nil }
             }
         }
+    }
+
+    /// Interrupt the tick sleep immediately when a real-time Spotify push or MediaRemote signal lands.
+    func wakeLoop() {
+        loopSleepTask?.cancel()
     }
 
     /// `StartLyricsIntent` entry point. Starts the loop if a background launch skipped `onAppear`,
@@ -315,6 +336,8 @@ final class NowPlayingCoordinator: ObservableObject {
     /// background, so it can't wait for the next tick (and nothing may be playing yet).
     func startFromIntent() async {
         EventLog.log("intent: start lyrics (activity \(liveActivity.healthSummary))")
+        // CarPlay Connects automations can fire a beat before AVAudioSession reports `.carAudio`.
+        intentGraceUntil = Date().addingTimeInterval(15)
         start()
         await liveActivity.ensureActivity(songId: track?.identityKey ?? "idle", initial: idleState)
         refreshActivityDiagnostics()
@@ -343,9 +366,8 @@ final class NowPlayingCoordinator: ObservableObject {
             positionUnknown = false
         case .spotify:
             Task { [spotify] in
-                do { try await spotify.seek(toMs: positionMs) } catch { EventLog.log("spotify seek failed: \(error)") }
+                await spotify.seek(toMs: positionMs)
             }
-            // Until Spotify's next answer (held off a moment so it reports the new spot).
             if var anchor = spotifyAnchor {
                 anchor.positionMs = positionMs
                 anchor.sampledAt = now
@@ -353,7 +375,6 @@ final class NowPlayingCoordinator: ObservableObject {
                 spotifyAnchor = anchor
             }
             spotifyStarts = []
-            lastSpotifyPoll = now.addingTimeInterval(1)
         }
         songStartAnchor = now.addingTimeInterval(-Double(positionMs) / 1000) // highlight jumps now
         refreshLineDates()
@@ -383,7 +404,10 @@ final class NowPlayingCoordinator: ObservableObject {
     /// (or the Start intent) brings it all back via `start()`.
     func stopFromIntent() async {
         EventLog.log("intent: stop lyrics")
+        spotify.stop()
         youTube.stopped()
+        loopSleepTask?.cancel()
+        loopSleepTask = nil
         loopTask?.cancel()
         loopTask = nil
         keepAlive.stop()
@@ -446,8 +470,13 @@ final class NowPlayingCoordinator: ObservableObject {
         switch phase {
         case .active:
             start() // idempotent; restarts the loop after a Stop Car Lyrics run
+            spotify.appBecameActive()
             keepAlive.appBecameActive()
-            Task { await liveActivity.restart(); refreshActivityDiagnostics() }
+            if allowsLiveActivity {
+                Task { await liveActivity.restart(); refreshActivityDiagnostics() }
+            } else {
+                Task { await liveActivity.endAll(); refreshActivityDiagnostics() }
+            }
             wasInBackground = false
         case .background:
             wasInBackground = true
@@ -461,6 +490,18 @@ final class NowPlayingCoordinator: ObservableObject {
         wasCarPlayConnected && !isCarPlayConnected
     }
 
+    nonisolated static func shouldShowLiveActivity(carPlayOnly: Bool, isCarPlayConnected: Bool, inIntentGrace: Bool = false) -> Bool {
+        !carPlayOnly || isCarPlayConnected || inIntentGrace
+    }
+
+    private var allowsLiveActivity: Bool {
+        Self.shouldShowLiveActivity(
+            carPlayOnly: carPlayOnly,
+            isCarPlayConnected: isCarPlayConnected,
+            inIntentGrace: Date() < intentGraceUntil
+        )
+    }
+
     private static var currentRouteHasCarPlay: Bool {
         AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .carAudio }
     }
@@ -471,13 +512,16 @@ final class NowPlayingCoordinator: ObservableObject {
             wasCarPlayConnected: isCarPlayConnected,
             isCarPlayConnected: connected
         )
-        if connected != isCarPlayConnected { EventLog.log("carplay \(connected ? "connected" : "disconnected")") }
+        if connected != isCarPlayConnected {
+            EventLog.log("carplay \(connected ? "connected" : "disconnected")")
+            wakeLoop()
+        }
         if !connected { wordsOff = false } // the safety net lasts one drive
         if let storedLyrics, let track { setLyrics(storedLyrics, for: track) } // speaker ↔ car: Atmos or stereo
         isCarPlayConnected = connected
         UserDefaults.standard.set(connected, forKey: Self.carPlayKey)
-        if shouldEnd {
-            Task { await liveActivity.endCurrent(); refreshActivityDiagnostics() }
+        if shouldEnd || !allowsLiveActivity {
+            Task { await liveActivity.endAll(); refreshActivityDiagnostics() }
         }
     }
 
@@ -589,44 +633,36 @@ final class NowPlayingCoordinator: ObservableObject {
         }
     }
 
-    /// Poll Spotify at most every `spotifyPollInterval`; extrapolate from the anchor between
-    /// polls to respect the API's rate limits.
+    /// Read Spotify's live playback state (pushed instantaneously via Dealer WebSocket, with
+    /// MediaRemote + REST fallback). Smooths steady-state REST wobble without delaying real pushes,
+    /// track changes, pauses/resumes or seeks.
     private func spotifyPlayback() async -> PlaybackState? {
-        guard spotify.isLoggedIn else { return nil }
-        let now = Date()
-        if let last = lastSpotifyPoll, now.timeIntervalSince(last) < Self.spotifyPollInterval {
-            return spotifyAnchor
-        }
-        lastSpotifyPoll = now
-        do {
-            var state = try await spotify.poll()
-            // Spotify's reported position wobbles ±0.6–1.3s between polls (2026-11-25 log): a median of
-            // the last few start estimates keeps the lyrics still; a jump over 2.5s is a seek, taken at once.
-            let start = state.sampledAt.addingTimeInterval(-Double(state.positionMs) / 1000)
-            if !state.isPlaying || state.track.identityKey != spotifyStartsTrack { spotifyStarts = [] }
-            spotifyStartsTrack = state.track.identityKey
-            let smoothed = Self.smoothedStart(&spotifyStarts, adding: start)
-            if state.isPlaying { state.sampledAt = smoothed.addingTimeInterval(Double(state.positionMs) / 1000) }
-            spotifyAnchor = state
-            if state.isPlaying { spotifyPlayingAt = now }
-            return state
-        } catch SpotifyClient.SpotifyError.notPlaying {
-            // Mid-song Spotify sometimes answers "nothing playing" for one poll (2026-11-28 19:01 and 19:15:
-            // Apple Music's paused song took the lyrics each time): keep the song for 10 s.
-            if spotifyAnchor?.isPlaying == true, now.timeIntervalSince(spotifyPlayingAt) < 10 { return spotifyAnchor }
+        guard spotify.isLoggedIn else {
             spotifyAnchor = nil
+            spotifyStarts = []
+            spotifyStartsTrack = nil
+            lastSpotifyPlaying = false
             return nil
-        } catch SpotifyClient.SpotifyError.unauthorized {
-            // Login is gone (the controller already dropped it) — stop replaying the last song.
-            spotifyAnchor = nil
-            return nil
-        } catch SpotifyClient.SpotifyError.rateLimited(let retry) {
-            // Back off: skip polling until Retry-After elapses.
-            lastSpotifyPoll = now.addingTimeInterval(TimeInterval(retry))
-            return spotifyAnchor
-        } catch {
-            return spotifyAnchor // network blip: keep extrapolating the last anchor
         }
+        guard var state = spotify.samplePlayback() else {
+            spotifyAnchor = nil
+            spotifyStarts = []
+            spotifyStartsTrack = nil
+            lastSpotifyPlaying = false
+            return nil
+        }
+        let start = state.sampledAt.addingTimeInterval(-Double(state.positionMs) / 1000)
+        let resetSmoothing = spotify.latestWasPush
+            || !state.isPlaying
+            || state.isPlaying != lastSpotifyPlaying
+            || state.track.identityKey != spotifyStartsTrack
+        if resetSmoothing { spotifyStarts = [] }
+        spotifyStartsTrack = state.track.identityKey
+        lastSpotifyPlaying = state.isPlaying
+        let smoothed = Self.smoothedStart(&spotifyStarts, adding: start)
+        if state.isPlaying { state.sampledAt = smoothed.addingTimeInterval(Double(state.positionMs) / 1000) }
+        spotifyAnchor = state
+        return state
     }
 
     // MARK: Lyrics
@@ -672,11 +708,11 @@ final class NowPlayingCoordinator: ObservableObject {
         case .appleMusic:
             if appleAccount.enabled, track.catalogID?.isEmpty == false {
                 names.append("apple")
-                if spotifyLyrics.isConnected { names.append("spotify-isrc") }
+                if spotify.isLoggedIn { names.append("spotify-isrc") }
             }
         case .spotify:
             if appleAccount.enabled { names.append("apple-twin") }
-            if spotifyLyrics.isConnected, track.catalogID?.isEmpty == false { names.append("spotify") }
+            if spotify.isLoggedIn, track.catalogID?.isEmpty == false { names.append("spotify") }
         case .youtubeMusic:
             // Apple's by title + artist, within a second (YouTube gives whole seconds).
             if appleAccount.enabled { names.append("apple-twin") }
@@ -713,8 +749,8 @@ final class NowPlayingCoordinator: ObservableObject {
                     if let own { fetched = own } else { fetched = try await ownLyrics(for: track) }
                 case "spotify-isrc":
                     guard let isrc = await appleAccount.isrc(songID: track.catalogID ?? "") else { throw SpotifyLyrics.Failure.notFound }
-                    fetched = try await spotifyLyrics.lyrics(isrc: isrc, durationMs: track.durationMs)
-                default: fetched = try await spotifyLyrics.lyrics(trackID: track.catalogID ?? "")
+                    fetched = try await spotify.lyrics(isrc: isrc, durationMs: track.durationMs)
+                default: fetched = try await spotify.lyrics(trackID: track.catalogID ?? "")
                 }
                 guard lyricsFetchToken == token else { return }
                 fetched.source = (fetched.source ?? name) + marks()
@@ -759,8 +795,8 @@ final class NowPlayingCoordinator: ObservableObject {
         guard let id = track.catalogID, !id.isEmpty else { throw AppleMusicLyrics.Failure.notFound }
         switch track.source {
         case .spotify:
-            guard spotifyLyrics.isConnected else { throw SpotifyLyrics.Failure.notFound }
-            return try await spotifyLyrics.lyrics(trackID: id)
+            guard spotify.isLoggedIn else { throw SpotifyLyrics.Failure.notFound }
+            return try await spotify.lyrics(trackID: id)
         case .youtubeMusic: return try await YouTubeMusicSource.timedLyrics(videoID: id)
         case .appleMusic: throw AppleMusicLyrics.Failure.notFound
         }
@@ -823,8 +859,7 @@ final class NowPlayingCoordinator: ObservableObject {
         if hidingForDriving {
             if currentLineIndex != nil { currentLineIndex = nil }
             let state = activityState(playback, positionMs: positionMs, current: Self.hiddenLine, next: nil)
-            await liveActivity.ensureActivity(songId: playback.track.identityKey, initial: state)
-            await liveActivity.update(state)
+            await syncLiveActivity(songId: playback.track.identityKey, state: state)
             return
         }
         guard let lyrics, lyrics.isSynced, !positionUnknown else {
@@ -840,8 +875,7 @@ final class NowPlayingCoordinator: ObservableObject {
             }
             refreshLineDates()
             publishWidgetFeed()
-            await liveActivity.ensureActivity(songId: playback.track.identityKey, initial: state)
-            await liveActivity.update(state)
+            await syncLiveActivity(songId: playback.track.identityKey, state: state)
             return
         }
         let idx = engine.currentIndex(in: lyrics, positionMs: positionMs)
@@ -888,9 +922,22 @@ final class NowPlayingCoordinator: ObservableObject {
             }
         }
         publishWidgetFeed()
+        guard allowsLiveActivity else {
+            await liveActivity.endAll()
+            return
+        }
         await liveActivity.ensureActivity(songId: playback.track.identityKey, initial: state)
         if state.lines?.contains(where: { $0.w != nil }) == true { lastWordPush = Date() }
         noteSlideSent(state)
+        await liveActivity.update(state)
+    }
+
+    private func syncLiveActivity(songId: String, state: LyricsActivityAttributes.ContentState) async {
+        guard allowsLiveActivity else {
+            await liveActivity.endAll()
+            return
+        }
+        await liveActivity.ensureActivity(songId: songId, initial: state)
         await liveActivity.update(state)
     }
 
@@ -1200,6 +1247,9 @@ final class NowPlayingCoordinator: ObservableObject {
     private func clear() {
         lastPlayback = nil
         spotifyAnchor = nil
+        spotifyStarts = []
+        spotifyStartsTrack = nil
+        lastSpotifyPlaying = false
         track = nil
         artwork = nil
         artworkBackdrop = nil
@@ -1208,8 +1258,12 @@ final class NowPlayingCoordinator: ObservableObject {
         lineDates = []
         status = "Nothing playing"
         publishWidgetFeed()
-        let idle = idleState
-        Task { await liveActivity.update(idle); refreshActivityDiagnostics() }
+        if allowsLiveActivity {
+            let idle = idleState
+            Task { await liveActivity.update(idle); refreshActivityDiagnostics() }
+        } else {
+            Task { await liveActivity.endAll(); refreshActivityDiagnostics() }
+        }
     }
 
     nonisolated static let hiddenLine = "Lyrics hidden while driving"

@@ -1,7 +1,6 @@
 import Foundation
 import AVFAudio
 import CryptoKit
-import notify
 import WebKit
 import CarLyricsCore
 
@@ -185,7 +184,6 @@ final class YouTubeMusicSource: ObservableObject {
     private static let stateKey = "youtubeMusic.timeline"
     static let signInURL = URL(string: "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F")!
     private static let origin = "https://music.youtube.com"
-    private static let mediaRemote = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_NOW)
 
     private init() {
         var saved = UserDefaults.standard.data(forKey: Self.stateKey)
@@ -210,16 +208,12 @@ final class YouTubeMusicSource: ObservableObject {
         isSignedIn = false
     }
 
-    /// MediaRemote posts these for every app's playback (names from iOS's MediaRemote binary).
+    /// MediaRemote posts these for every app's playback (shared via `MediaRemoteBridge`).
     func start() {
         guard !observing else { return }
         observing = true
-        for (name, playState) in [("com.apple.MediaRemote.nowPlayingApplicationIsPlayingDidChange", true),
-                                  ("com.apple.MediaRemote.lockScreenControlsDidChange", false)] {
-            var token: Int32 = 0
-            notify_register_dispatch(name, &token, .main) { _ in
-                MainActor.assumeIsolated { YouTubeMusicSource.shared.signal(playState: playState) }
-            }
+        MediaRemoteBridge.addSignalObserver { [weak self] playState in
+            self?.signal(playState: playState)
         }
     }
 
@@ -251,13 +245,7 @@ final class YouTubeMusicSource: ObservableObject {
     /// Jump YouTube Music to `ms` (MediaRemote's SeekToPlaybackPosition, command 24, which iOS hands to
     /// the now-playing app). The song's clock is then known again.
     func seek(toMs ms: Int) {
-        typealias Send = @convention(c) (UInt32, CFDictionary?) -> Bool
-        guard let mr = Self.mediaRemote, let fn = dlsym(mr, "MRMediaRemoteSendCommand"),
-              let key = dlsym(mr, "kMRMediaRemoteOptionPlaybackPosition")?.assumingMemoryBound(to: CFString.self).pointee else {
-            EventLog.log("youtube music seek: MediaRemote missing")
-            return
-        }
-        let sent = unsafeBitCast(fn, to: Send.self)(24, [key: Double(max(0, ms)) / 1000] as CFDictionary)
+        let sent = MediaRemoteBridge.seek(toMs: ms)
         timeline.seeked(toMs: ms, at: Date())
         positionKnown = timeline.positionKnown
         EventLog.log("youtube music seek to \(ms / 1000)s sent=\(sent)")
