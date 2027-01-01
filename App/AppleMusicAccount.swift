@@ -144,6 +144,7 @@ final class AppleMusicAccount: ObservableObject {
             status = "Couldn't connect: \(Self.describe(error))"
             EventLog.log("apple music connect failed: \(Self.describe(error))")
             if case AppleMusicLyrics.Failure.userTokenRejected = error { needsSignIn = true }
+            if (error as NSError).domain == SKErrorDomain { needsSignIn = true }
             return nil
         }
     }

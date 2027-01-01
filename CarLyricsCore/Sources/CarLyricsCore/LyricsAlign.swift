@@ -32,7 +32,8 @@ public enum LyricsAlign {
     }
 
     private static func words(_ text: String) -> [String] {
-        text.lowercased().split { !$0.isLetter && !$0.isNumber && $0 != "'" }.map { $0.replacingOccurrences(of: "'", with: "") }
+        let latin = Transliterator.needsRomanization(text) ? Transliterator.romanize(text) : text
+        return latin.lowercased().split { !$0.isLetter && !$0.isNumber && $0 != "'" }.map { $0.replacingOccurrences(of: "'", with: "") }
     }
 
     /// Mostly the same words (Jaccard ≥ 0.8): sources differ in a comma, a "(yeah)" or a spelling.
