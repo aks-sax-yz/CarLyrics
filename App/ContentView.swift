@@ -148,19 +148,30 @@ private struct LyricsList: View {
         }
     }
 
-    /// The line playing at `date`: exact from the line start times while playing, else the
-    /// coordinator's last tick (paused, unsynced, or a source without timing).
+    /// The line playing at `date`: O(log N) binary search over sorted `lineDates` while playing,
+    /// else the coordinator's last tick (paused, unsynced, or a source without timing).
     private func currentLine(at date: Date) -> Int? {
         let dates = coordinator.lineDates
         guard !dates.isEmpty else { return coordinator.currentLineIndex }
-        return dates.lastIndex { $0 <= date }
+        var lo = 0, hi = dates.count - 1, ans: Int?
+        while lo <= hi {
+            let mid = (lo + hi) >> 1
+            if dates[mid] <= date {
+                ans = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        return ans
     }
 
     private func lineView(index: Int, line: LyricsLine, current: Int?) -> some View {
         let isCurrent = index == current
         let isPast = current.map { index < $0 } ?? false
-        // Word-timed lyrics: the words as one line, so it doesn't reflow when it starts.
-        let text = line.words.map { $0.map(\.text).joined(separator: " ") } ?? line.text
+        // AppleTTML and LyricsPlusClient already store `line.text` as the joined words; avoid
+        // re-joining 50+ lines on every render unless `line.text` is unexpectedly empty.
+        let text = !line.text.isEmpty ? line.text : (line.words?.map(\.text).joined(separator: " ") ?? "")
         let dates = coordinator.lineDates
         return Group {
             if isCurrent, lyrics.isSynced, index < dates.count, !text.isEmpty {

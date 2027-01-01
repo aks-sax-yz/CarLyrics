@@ -17,6 +17,8 @@ struct WordLineView: View {
     /// Held-word swell: only for real word timings, not `estimated` ones.
     let swell: Bool
 
+    @Environment(\.scenePhase) private var scenePhase
+
     /// Precomputed once per line instead of rebuilt 60–120×/s inside `TimelineView(.animation)`.
     private let attributedText: Text
     private let timings: [(start: Int, end: Int)]
@@ -44,7 +46,8 @@ struct WordLineView: View {
     }
 
     var body: some View {
-        TimelineView(.animation) { context in
+        // Freeze the 60-120fps CADisplayLink immediately whenever the app isn't active.
+        TimelineView(.animation(paused: scenePhase != .active)) { context in
             let nowMs = lineTimeMs + Int(context.date.timeIntervalSince(lineStart) * 1000)
             attributedText
                 .font(.system(size: fontSize, weight: .bold))
@@ -115,10 +118,18 @@ struct WordLineRenderer: TextRenderer {
             }
         }
 
-        let slices = Array(run)
-        guard let first = slices.first, let last = slices.last else { return }
-        let minX = first.typographicBounds.rect.minX
-        let width = max(last.typographicBounds.rect.maxX - minX, 1)
+        // Single-pass bounds scan without allocating an `Array(run)` on every 60-120fps frame.
+        var minX: CGFloat = 0
+        var maxX: CGFloat = 0
+        var n = 0
+        for slice in run {
+            let rect = slice.typographicBounds.rect
+            if n == 0 { minX = rect.minX }
+            maxX = rect.maxX
+            n += 1
+        }
+        guard n > 0 else { return }
+        let width = max(maxX - minX, 1)
         let p = min(max(elapsed / duration, 0), 1)
 
         // The bright edge: ±0.45em soft, crossing the word over its duration.
@@ -131,25 +142,27 @@ struct WordLineRenderer: TextRenderer {
         // swell stays for 1s+ and 2–7 letters, where spreading the letters doesn't crowd the line
         // (grapheme count ≈ glyphs once romanized). Long, one-letter or 0.7–1s held words crawled unlit before
         // (Akshat, 2026-11-27).
-        let n = slices.count
         let glows = swell && duration >= 0.7 && n >= 1
         let held = glows && duration >= 1 && (2...7).contains(n)
         let k = min(max(duration - 1, 0), 1)
         let glowMax = glows ? 0.45 * min(max((duration - 0.7) / 0.5, 0), 1) : 0
+        let stagger = glows ? min(0.4 * duration / Double(n), 0.4) : 0
+        let rise = glows ? max(2 * duration / Double(n), 0.05) : 0
+        let fall = glows ? min(duration, 3) : 0
+        let denom = n > 1 ? Double(n - 1) / 2 : 1
 
-        for (j, slice) in slices.enumerated() {
+        var j = 0
+        for slice in run {
             let rect = slice.typographicBounds.rect
             var c = context
             let mid = rect.midX - minX
             c.opacity = 0.4 + 0.6 * min(max((edge - mid) / soft + 0.5, 0), 1)
             c.translateBy(x: 0, y: lift)
             if glows {
-                let stagger = min(0.4 * duration / Double(n), 0.4)
-                let rise = max(2 * duration / Double(n), 0.05)
-                let env = Self.envelope(elapsed - Double(j) * stagger, rise: rise, fall: min(duration, 3))
+                let env = Self.envelope(elapsed - Double(j) * stagger, rise: rise, fall: fall)
                 if env > 0 {
                     if held {
-                        let side = n > 1 ? (Double(j) - Double(n - 1) / 2) / (Double(n - 1) / 2) : 0
+                        let side = n > 1 ? (Double(j) - denom) / denom : 0
                         let scale = 1 + 0.1 * k * env
                         c.translateBy(x: 0.05 * em * k * env * side, y: -0.05 * em * k * env)
                         c.translateBy(x: rect.midX, y: rect.midY)
@@ -160,6 +173,7 @@ struct WordLineRenderer: TextRenderer {
                 }
             }
             c.draw(slice)
+            j += 1
         }
     }
 

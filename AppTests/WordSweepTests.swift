@@ -88,10 +88,46 @@ final class WordSweepTests: XCTestCase {
             return LyricsLine(timeMs: i * 4000, text: words.map(\.text).joined(separator: " "), words: words)
         }
         let lyrics = TimedLyrics(lines: (0..<30).map(line), isSynced: true)
-        let window = NowPlayingCoordinator.lyricWindow(lyrics, index: 4, songStart: Date(), userOffsetMs: 0, words: true)
+        let now = Date()
+        let window = NowPlayingCoordinator.lyricWindow(lyrics, index: 4, songStart: now, userOffsetMs: 0, words: true)
         XCTAssertEqual(window.count, 12)
         XCTAssertTrue(window.allSatisfy { $0.words?.count == 8 })
         XCTAssertLessThan(try JSONEncoder().encode(window).count, 3_000) // the state's 3.5KB guard has room for the rest
+
+        // Pre-encoded payloads must produce byte-for-byte identical TimedLines.
+        let pre = lyrics.lines.map { l -> String? in
+            guard let w = l.words, !w.isEmpty else { return nil }
+            let base = l.timeMs
+            return WordSweep.encode(w.indices.map { k in
+                let end = w[k].endMs ?? (k + 1 < w.count ? w[k + 1].timeMs : l.endMs ?? w[k].timeMs + 300)
+                return WordSweep.Word(chars: w[k].text.count, start: Double(w[k].timeMs - base) / 1000, end: Double(end - base) / 1000)
+            })
+        }
+        let cachedWindow = NowPlayingCoordinator.lyricWindow(lyrics, index: 4, songStart: now, userOffsetMs: 0, words: true, encodedWords: pre)
+        XCTAssertEqual(cachedWindow, window)
+    }
+
+    func testDecodeHandlesTwoFieldTokensExtraSpacesAndUnicodeSpans() {
+        let decoded = WordSweep.decode("  4.0  5.500.900   bad 3.1200  ")
+        XCTAssertEqual(decoded.count, 3)
+        XCTAssertEqual(decoded[0], .init(chars: 4, start: 0, end: 0.5))
+        XCTAssertEqual(decoded[1], .init(chars: 5, start: 0.5, end: 0.9))
+        XCTAssertEqual(decoded[2], .init(chars: 3, start: 1.2, end: 1.5))
+
+        // Verify CTLine UTF-16 offset mapping handles accented & multi-scalar characters accurately.
+        let text = "café naïve résumé"
+        let words: [WordSweep.Word] = [
+            .init(chars: 4, start: 0, end: 0.4),
+            .init(chars: 5, start: 0.5, end: 1.0),
+            .init(chars: 6, start: 1.1, end: 1.7),
+        ]
+        let spans = WordSweep.spans(words, text: text, font: font)
+        XCTAssertEqual(spans.count, 3)
+        XCTAssertEqual(spans[0].x0, 0)
+        XCTAssertGreaterThan(spans[0].x1, 0)
+        XCTAssertGreaterThan(spans[1].x0, spans[0].x1)
+        XCTAssertGreaterThan(spans[2].x0, spans[1].x1)
+        XCTAssertGreaterThan(spans[2].x1, spans[2].x0)
     }
 }
 

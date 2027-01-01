@@ -7,9 +7,24 @@ import UIKit
 enum LyricFit {
     typealias Line = LyricsActivityAttributes.TimedLine
 
+    /// Cached bold UIFonts for common widget sizes so GeometryReaders and ForEach loops don't
+    /// re-fetch font descriptors repeatedly.
+    private static let font14 = UIFont.systemFont(ofSize: 14, weight: .bold)
+    private static let font16 = UIFont.systemFont(ofSize: 16, weight: .bold)
+    private static let font18 = UIFont.systemFont(ofSize: 18, weight: .bold)
+    private static let font20 = UIFont.systemFont(ofSize: 20, weight: .bold)
+
     /// The lyric font everywhere the widget fits lines. A fixed size (not a text style) so the
     /// measurement here is exactly what SwiftUI draws.
-    static func font(_ size: CGFloat) -> UIFont { .systemFont(ofSize: size, weight: .bold) }
+    static func font(_ size: CGFloat) -> UIFont {
+        switch size {
+        case 14: font14
+        case 16: font16
+        case 18: font18
+        case 20: font20
+        default: .systemFont(ofSize: size, weight: .bold)
+        }
+    }
 
     /// Part k of a line shows at the line's start plus its share (by characters) of the time to the
     /// next line. A line with no next one (the song's last) is given ~12 characters a second.
@@ -58,15 +73,32 @@ enum LyricFit {
             return [text]
         }
         var wrapped: [String] = []
+        let spaceWidth = (" " as NSString).size(withAttributes: attrs).width
+        var currentLineWidth: CGFloat = 0
         for word in text.split(separator: " ") {
+            let wordStr = String(word)
+            let wordWidth = (wordStr as NSString).size(withAttributes: attrs).width
             if let last = wrapped.last {
-                let candidate = last + " " + word
-                if (candidate as NSString).size(withAttributes: attrs).width <= room {
-                    wrapped[wrapped.count - 1] = candidate
+                // Fast accept/reject via accumulated width before falling back to full-line measurement
+                // near the wrap edge (kerning can narrow a line by ~1-2pt).
+                let est = currentLineWidth + spaceWidth + wordWidth
+                if est <= room {
+                    wrapped[wrapped.count - 1] = last + " " + wordStr
+                    currentLineWidth = est
                     continue
                 }
+                if est <= room + 6 {
+                    let candidate = last + " " + wordStr
+                    let exact = (candidate as NSString).size(withAttributes: attrs).width
+                    if exact <= room {
+                        wrapped[wrapped.count - 1] = candidate
+                        currentLineWidth = exact
+                        continue
+                    }
+                }
             }
-            wrapped.append(String(word))
+            wrapped.append(wordStr)
+            currentLineWidth = wordWidth
         }
         let rows = max(rows, 1)
         guard wrapped.count > rows else {

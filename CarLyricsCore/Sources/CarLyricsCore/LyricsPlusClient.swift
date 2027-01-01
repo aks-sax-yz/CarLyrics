@@ -140,13 +140,15 @@ public struct LyricsPlusClient: Sendable {
         }
     }
 
+    private static let jsonDecoder = JSONDecoder()
+
     /// True when a 404 body is KPoe's structured JSON error (`{"error": ...}`) rather than a proxy/CDN error page.
     static func isKPoeErrorPayload(_ data: Data) -> Bool {
         struct ErrorEnvelope: Decodable {
             struct Details: Decodable { var status: Int?; var message: String? }
             var error: Details?
         }
-        if let env = try? JSONDecoder().decode(ErrorEnvelope.self, from: data), env.error != nil {
+        if let env = try? jsonDecoder.decode(ErrorEnvelope.self, from: data), env.error != nil {
             return true
         }
         return false
@@ -211,7 +213,7 @@ public struct LyricsPlusClient: Sendable {
             var lyrics: [Line]?
         }
 
-        guard let doc = try? JSONDecoder().decode(Document.self, from: data),
+        guard let doc = try? jsonDecoder.decode(Document.self, from: data),
               let rawLines = doc.lyrics, !rawLines.isEmpty else {
             return nil
         }

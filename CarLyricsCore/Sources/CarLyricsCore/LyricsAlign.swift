@@ -10,7 +10,7 @@ public enum LyricsAlign {
     /// little before its first syllable (LyricFind ran 0.43s ahead of Apple on Janice STFU, the same copy).
     /// ponytail: a fixed dead zone; learn each source's own lead if real copies turn out closer than 0.7s.
     public static func offsetMs(apple: TimedLyrics, own: TimedLyrics) -> Int? {
-        guard apple.isSynced, own.isSynced else { return nil }
+        guard apple.isSynced, own.isSynced, apple.lines.count >= 5, own.lines.count >= 5 else { return nil }
         let ownSets = own.lines.map { Set(Self.words($0.text)) }
         var diffs: [Int] = []
         var next = 0
@@ -33,7 +33,9 @@ public enum LyricsAlign {
 
     private static func words(_ text: String) -> [String] {
         let latin = Transliterator.needsRomanization(text) ? Transliterator.romanize(text) : text
-        return latin.lowercased().split { !$0.isLetter && !$0.isNumber && $0 != "'" }.map { $0.replacingOccurrences(of: "'", with: "") }
+        return latin.lowercased().split { !$0.isLetter && !$0.isNumber && $0 != "'" }.map { token in
+            token.contains("'") ? token.replacingOccurrences(of: "'", with: "") : String(token)
+        }
     }
 
     /// Mostly the same words (Jaccard ≥ 0.8): sources differ in a comma, a "(yeah)" or a spelling.

@@ -123,14 +123,14 @@ struct LyricsSmallView: View {
                     let _ = RenderStamp.noteCar(width: geo.size.width) // Karaoke 2 cuts lines to this in the car
                     let style = state.transition?.lineStyle ?? .instant
                     let lines = state.lines ?? []
-                    let parts = LyricFit.split(lines, width: geo.size.width, font: LyricFit.font(big), rows: 1)
                     let glow = state.lite != true && !(state.background?.wantsDarkText ?? false)
                     if state.slide == true, !lines.isEmpty {
                         // Karaoke 2: the app pushes each line and the next one moves up into place, as on the
-                        // lock screen. A line wider than the box still cuts between its parts.
+                        // lock screen. Lines are already pre-split by the app, so skip `LyricFit.split` here.
                         SlideColumn(state: state, currentFont: .lyric(big), nextFont: .lyric(small),
                                     size: big, currentRows: 1, nextRows: 1, showNext: showNext, spacing: 2, glow: glow)
                     } else {
+                        let parts = LyricFit.split(lines, width: geo.size.width, font: LyricFit.font(big), rows: 1)
                         VStack(alignment: .leading, spacing: 2) {
                             ClockedText(lines: parts, fallback: state.currentLine, style: style, wordFontSize: big, glow: glow, ink: state.ink, unsung: state.ink.opacity(0.4))
                                 .font(.lyric(big))

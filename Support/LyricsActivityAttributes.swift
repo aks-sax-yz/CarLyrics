@@ -93,7 +93,19 @@ struct LyricsActivityAttributes: ActivityAttributes {
         var words: [WordSweep.Word]? {
             guard let w else { return nil }
             let words = WordSweep.decode(w)
-            return !words.isEmpty && words.count == text.split(separator: " ").count ? words : nil
+            guard !words.isEmpty else { return nil }
+            // Count space-separated tokens in UTF-8 without allocating a [Substring] array.
+            var count = 0
+            var inWord = false
+            for byte in text.utf8 {
+                if byte == 0x20 {
+                    inWord = false
+                } else if !inWord {
+                    inWord = true
+                    count += 1
+                }
+            }
+            return words.count == count ? words : nil
         }
     }
 

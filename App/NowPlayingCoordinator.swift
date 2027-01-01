@@ -58,6 +58,9 @@ final class NowPlayingCoordinator: ObservableObject {
     @Published var lyricsBackground: LyricsBackground {
         didSet {
             UserDefaults.standard.set(lyricsBackground.rawValue, forKey: Self.backgroundKey)
+            if lyricsBackground == .albumArt, let track {
+                prepareArtwork(for: track)
+            }
             wakeLoop()
         }
     }
@@ -241,6 +244,24 @@ final class NowPlayingCoordinator: ObservableObject {
         return cache
     }()
     private var artworkTask: Task<Void, Never>?
+    /// Track whose artwork download + Core Image blur was deferred while backgrounded with non-Album background.
+    private var pendingArtworkTrack: NowPlayingTrack?
+    /// Cache key of the JPEG currently written on disk as `artFile`, avoiding redundant App Group disk writes.
+    private var lastWrittenArtKey: String?
+    /// Pre-encoded `WordSweep` strings (`TimedLine.w`) per line of the active `lyrics`, built once per song.
+    private var preEncodedWords: [String?]?
+
+    private struct LyricWindowKey: Equatable {
+        let lyricsRevision: UInt64
+        let fromIndex: Int
+        let count: Int
+        let intro: Bool
+        let songStart: Date
+        let totalShiftMs: Int
+        let words: Bool
+        let slide: Bool
+    }
+    private var lastWindowCache: (key: LyricWindowKey, lines: [LyricsActivityAttributes.TimedLine])?
 
     private var lastPlayback: PlaybackState?
     /// Consecutive ticks with nothing playing. Debounces `clear()` so a 1-2s track-change gap
@@ -608,6 +629,10 @@ final class NowPlayingCoordinator: ObservableObject {
             spotify.appBecameActive()
             syncKeepAlive()
             keepAlive.appBecameActive()
+            if let pending = pendingArtworkTrack, pending.identityKey == track?.identityKey {
+                pendingArtworkTrack = nil
+                prepareArtwork(for: pending)
+            }
             wakeLoop()
             if allowsLiveActivity {
                 Task { await liveActivity.restart(); refreshActivityDiagnostics() }
@@ -925,8 +950,49 @@ final class NowPlayingCoordinator: ObservableObject {
     private func fetchLyrics(for track: NowPlayingTrack, token: UUID, cached: TimedLyrics?) async {
         var missed: [String] = [] // services that said they have none: remembered, so not asked again
         let marks = { missed.map { " \($0)=none" }.joined() }
-        var own: TimedLyrics? // the song's service's own lyrics, once fetched for the alignment
-        for name in services(for: track, cached: cached) {
+        let serviceList = services(for: track, cached: cached)
+
+        // Reuse already-cached own lyrics (during a background word-timing upgrade) or prefetch
+        // `ownLyrics` concurrently alongside `apple-twin` / `lyricsplus` so alignment + fallback add
+        // zero serial network latency (max(T_word, T_own) instead of T_word + T_own).
+        let cachedIsOwn: Bool = {
+            guard let cached, cached.isSynced, let src = cached.source else { return false }
+            switch track.source {
+            case .spotify: return src.hasPrefix("spotify")
+            case .youtubeMusic: return src.hasPrefix("youtube")
+            case .appleMusic: return false
+            }
+        }()
+        let needsOwn = track.source != .appleMusic
+            && serviceList.contains { $0 == "apple-twin" || $0 == "lyricsplus" || $0 == "spotify" || $0 == "youtube" }
+        var ownResult: Result<TimedLyrics, Error>? = cachedIsOwn ? cached.map { .success($0) } : nil
+        let ownTask: Task<Result<TimedLyrics, Error>, Never>? = (!cachedIsOwn && needsOwn)
+            ? Task { [weak self] in
+                guard let self else { return .failure(CancellationError()) }
+                do { return .success(try await self.ownLyrics(for: track)) }
+                catch { return .failure(error) }
+            }
+            : nil
+        defer { ownTask?.cancel() }
+
+        func resolveOwnResult() async -> Result<TimedLyrics, Error> {
+            if let ownResult { return ownResult }
+            if let ownTask {
+                let r = await ownTask.value
+                ownResult = r
+                return r
+            }
+            do {
+                let r = try await ownLyrics(for: track)
+                ownResult = .success(r)
+                return .success(r)
+            } catch {
+                ownResult = .failure(error)
+                return .failure(error)
+            }
+        }
+
+        for name in serviceList {
             do {
                 var fetched: TimedLyrics
                 switch name {
@@ -934,7 +1000,7 @@ final class NowPlayingCoordinator: ObservableObject {
                 case "apple-twin":
                     fetched = try await appleAccount.lyrics(twinOf: track)
                     // Shift Apple's word timing onto the service's copy, measured against its own lyrics.
-                    if own == nil { own = try? await ownLyrics(for: track) }
+                    let own = try? await resolveOwnResult().get()
                     let shift = own.flatMap { LyricsAlign.offsetMs(apple: fetched, own: $0) }
                     fetched.offsetMs -= shift ?? 0 // offsetMs > 0 shows lyrics sooner
                     fetched.source = (fetched.source ?? name) + " aligned=\(shift.map { "\($0)ms" } ?? "none")"
@@ -942,18 +1008,18 @@ final class NowPlayingCoordinator: ObservableObject {
                     fetched = try await lyricsPlus.lyrics(for: track, wordsOnly: true)
                     if track.source != .appleMusic {
                         // Align LyricsPlus's word timing onto Spotify's / YouTube Music's own clock.
-                        if own == nil { own = try? await ownLyrics(for: track) }
+                        let own = try? await resolveOwnResult().get()
                         let shift = own.flatMap { LyricsAlign.offsetMs(apple: fetched, own: $0) }
                         fetched.offsetMs -= shift ?? 0
                         fetched.source = (fetched.source ?? name) + " aligned=\(shift.map { "\($0)ms" } ?? "none")"
                     }
                 case "youtube":
-                    if let own { fetched = own } else { fetched = try await ownLyrics(for: track) }
+                    fetched = try await resolveOwnResult().get()
                 case "spotify-isrc":
                     guard let isrc = await appleAccount.isrc(songID: track.catalogID ?? "") else { throw SpotifyLyrics.Failure.notFound }
                     fetched = try await spotify.lyrics(isrc: isrc, durationMs: track.durationMs)
                 default:
-                    if let own { fetched = own } else { fetched = try await spotify.lyrics(trackID: track.catalogID ?? "") }
+                    fetched = try await resolveOwnResult().get()
                 }
                 guard lyricsFetchToken == token else { return }
                 fetched.source = (fetched.source ?? name) + marks()
@@ -1033,7 +1099,25 @@ final class NowPlayingCoordinator: ObservableObject {
         }
         lyrics = display
         lyricsRevision &+= 1
+        preEncodedWords = Self.encodeWordPayloads(for: display)
+        lastWindowCache = nil
         refreshLineDates()
+    }
+
+    /// Pre-encodes each line's `WordSweep` payload once when lyrics load so the 1s tick loop and
+    /// `slideParts` never re-run `WordSweep.encode` or allocate `[WordSweep.Word]` per tick.
+    private static func encodeWordPayloads(for lyrics: TimedLyrics) -> [String?]? {
+        guard lyrics.lines.contains(where: { $0.words?.isEmpty == false }) else { return nil }
+        return lyrics.lines.map { line in
+            guard let w = line.words, !w.isEmpty else { return nil }
+            let base = line.timeMs
+            let timed = w.indices.map { k in
+                let end = w[k].endMs ?? (k + 1 < w.count ? w[k + 1].timeMs : line.endMs ?? w[k].timeMs + 300)
+                return WordSweep.Word(chars: w[k].text.count, start: Double(w[k].timeMs - base) / 1000,
+                                      end: Double(end - base) / 1000)
+            }
+            return WordSweep.encode(timed)
+        }
     }
 
     /// Apple Music's default ("Automatic") plays Dolby Atmos on the iPhone's speakers and on
@@ -1049,18 +1133,36 @@ final class NowPlayingCoordinator: ObservableObject {
 
     /// Prepares artwork, blurred backdrop, average colour, and 96px Live Activity JPEG off `@MainActor`,
     /// backed by a bounded LRU `NSCache` so skipping back to a recent track is instant with zero network
-    /// or Core Image GPU cost.
+    /// or Core Image GPU cost. Defers all artwork network/GPU/disk work while backgrounded unless the
+    /// user selected the Album background (CarPlay drives on Glass/Solid pay zero artwork cost).
     private func prepareArtwork(for song: NowPlayingTrack) {
         artworkTask?.cancel()
         artworkTask = nil
+        let needsActivityArt = lyricsBackground == .albumArt
+        if wasInBackground && !needsActivityArt {
+            pendingArtworkTrack = song
+            artwork = nil
+            artworkBackdrop = nil
+            albumColor = nil
+            artFile = nil
+            return
+        }
+        pendingArtworkTrack = nil
         let cacheKeyString = song.artworkURL ?? "\(song.source.rawValue)|\(song.identityKey)"
 
         if let cached = artworkCache.object(forKey: cacheKeyString as NSString) {
             artwork = cached.artwork
             artworkBackdrop = cached.backdrop
             albumColor = cached.albumColor
+            if !needsActivityArt {
+                artFile = nil
+                return
+            }
+            if lastWrittenArtKey == cacheKeyString, artFile != nil {
+                return
+            }
             artFile = nil
-            let jpeg = cached.activityJPEG
+            let jpeg = cached.activityJPEG ?? Self.renderActivityJPEG(from: cached.backdrop)
             let songKey = song.identityKey
             artworkTask = Task.detached(priority: .userInitiated) { [weak self] in
                 let fileName = Self.writeActivityArt(jpeg: jpeg)
@@ -1068,6 +1170,7 @@ final class NowPlayingCoordinator: ObservableObject {
                 await MainActor.run { [weak self] in
                     guard let self, self.track?.identityKey == songKey else { return }
                     self.artFile = fileName
+                    self.lastWrittenArtKey = fileName != nil ? cacheKeyString : nil
                     self.publishWidgetFeed()
                     self.wakeLoop()
                 }
@@ -1091,7 +1194,10 @@ final class NowPlayingCoordinator: ObservableObject {
 
         let remoteURL = localImage == nil ? song.artworkURL.flatMap(URL.init(string:)) : nil
         guard localImage != nil || remoteURL != nil else {
-            Task.detached(priority: .utility) { _ = Self.writeActivityArt(jpeg: nil) }
+            if needsActivityArt, lastWrittenArtKey != nil {
+                lastWrittenArtKey = nil
+                Task.detached(priority: .utility) { _ = Self.writeActivityArt(jpeg: nil) }
+            }
             return
         }
 
@@ -1103,13 +1209,13 @@ final class NowPlayingCoordinator: ObservableObject {
                 image = Self.downsample(data: data, maxPixel: 240) ?? UIImage(data: data)
             }
             guard !Task.isCancelled, let image else {
-                _ = Self.writeActivityArt(jpeg: nil)
+                if needsActivityArt { _ = Self.writeActivityArt(jpeg: nil) }
                 return
             }
             let backdrop = Self.backdrop(from: image)
             let color = AppleMusicSource.averageColor(image)
-            let jpeg = Self.renderActivityJPEG(from: backdrop)
-            let fileName = Self.writeActivityArt(jpeg: jpeg)
+            let jpeg = needsActivityArt ? Self.renderActivityJPEG(from: backdrop) : nil
+            let fileName = needsActivityArt ? Self.writeActivityArt(jpeg: jpeg) : nil
             guard !Task.isCancelled else { return }
             let entry = CachedArtwork(artwork: image, backdrop: backdrop, albumColor: color, activityJPEG: jpeg)
             let cost = Int(image.size.width * image.size.height * image.scale * image.scale * 4)
@@ -1122,6 +1228,9 @@ final class NowPlayingCoordinator: ObservableObject {
                 self.artworkBackdrop = entry.backdrop
                 self.albumColor = entry.albumColor
                 self.artFile = fileName
+                if needsActivityArt {
+                    self.lastWrittenArtKey = fileName != nil ? cacheKeyString : nil
+                }
                 self.publishWidgetFeed()
                 self.wakeLoop()
             }
@@ -1202,8 +1311,27 @@ final class NowPlayingCoordinator: ObservableObject {
                 state.lines = k.map { Array(parts[$0..<min($0 + 3, parts.count)]) } ?? [.init(text: "", at: start)] + parts.prefix(2)
             } else {
                 let windowIdx = slide && !lineDates.isEmpty ? lineDates.lastIndex { $0 <= ahead } : idx
-                state.lines = Self.lyricWindow(lyrics, index: windowIdx, songStart: start, userOffsetMs: engine.userOffsetMs,
-                                               words: words, slide: slide)
+                let from = slide ? windowIdx ?? 0 : (windowIdx ?? 0) / 4 * 4
+                let count = slide ? (windowIdx == nil ? 2 : 3) : 12
+                let intro = slide ? windowIdx == nil : from == 0
+                let wKey = LyricWindowKey(
+                    lyricsRevision: lyricsRevision,
+                    fromIndex: from,
+                    count: count,
+                    intro: intro,
+                    songStart: start,
+                    totalShiftMs: lyrics.offsetMs + engine.userOffsetMs,
+                    words: words,
+                    slide: slide
+                )
+                if let cached = lastWindowCache, cached.key == wKey {
+                    state.lines = cached.lines
+                } else {
+                    let built = Self.lyricWindow(lyrics, index: windowIdx, songStart: start, userOffsetMs: engine.userOffsetMs,
+                                                 words: words, slide: slide, encodedWords: preEncodedWords)
+                    lastWindowCache = (wKey, built)
+                    state.lines = built
+                }
             }
             if slide { state.probe = probe(for: state.lines?.first?.at) }
             state.slide = slide ? true : nil
@@ -1338,7 +1466,7 @@ final class NowPlayingCoordinator: ObservableObject {
         )
         if let cache = slidePartsCache, cache.key == key { return cache.parts }
         let all = Self.lyricWindow(lyrics, index: 0, songStart: start, userOffsetMs: engine.userOffsetMs, words: words,
-                                   slide: true, count: lyrics.lines.count)
+                                   slide: true, count: lyrics.lines.count, encodedWords: preEncodedWords)
         let parts = LyricFit.split(all, width: width, font: LyricFit.font(size), rows: rows)
         slidePartsCache = (key, parts)
         return parts
@@ -1512,7 +1640,8 @@ final class NowPlayingCoordinator: ObservableObject {
     /// `words`: Karaoke's word timings ride along (`TimedLine.w`) for lines that have them.
     /// `slide`: the phone's per-line window instead: the current line and the two after it.
     nonisolated static func lyricWindow(_ lyrics: TimedLyrics, index: Int?, songStart: Date, userOffsetMs: Int,
-                                        words: Bool = false, slide: Bool = false, count: Int? = nil)
+                                        words: Bool = false, slide: Bool = false, count: Int? = nil,
+                                        encodedWords: [String?]? = nil)
         -> [LyricsActivityAttributes.TimedLine] {
         let lines = lyrics.lines
         let from = slide ? index ?? 0 : (index ?? 0) / 4 * 4
@@ -1520,16 +1649,25 @@ final class NowPlayingCoordinator: ObservableObject {
         let shiftMs = Double(userOffsetMs + lyrics.offsetMs)
         let at = { (ms: Int) in songStart.addingTimeInterval((Double(ms) - shiftMs) / 1000) }
         let intro = slide ? index == nil : from == 0
-        var window: [LyricsActivityAttributes.TimedLine] = intro ? [.init(text: "", at: songStart)] : []
+        var window: [LyricsActivityAttributes.TimedLine] = []
+        window.reserveCapacity(count + (intro ? 1 : 0))
+        if intro { window.append(.init(text: "", at: songStart)) }
         for i in from..<min(from + count, lines.count) {
             if words, let w = lines[i].words, !w.isEmpty {
                 let base = lines[i].timeMs
-                let timed = w.indices.map { k in
-                    let end = w[k].endMs ?? (k + 1 < w.count ? w[k + 1].timeMs : lines[i].endMs ?? w[k].timeMs + 300)
-                    return WordSweep.Word(chars: w[k].text.count, start: Double(w[k].timeMs - base) / 1000,
-                                          end: Double(end - base) / 1000)
+                let payload: String
+                if let cached = encodedWords, i < cached.count, let pre = cached[i] {
+                    payload = pre
+                } else {
+                    let timed = w.indices.map { k in
+                        let end = w[k].endMs ?? (k + 1 < w.count ? w[k + 1].timeMs : lines[i].endMs ?? w[k].timeMs + 300)
+                        return WordSweep.Word(chars: w[k].text.count, start: Double(w[k].timeMs - base) / 1000,
+                                              end: Double(end - base) / 1000)
+                    }
+                    payload = WordSweep.encode(timed)
                 }
-                window.append(.init(text: w.map(\.text).joined(separator: " "), at: at(base), w: WordSweep.encode(timed)))
+                let text = lines[i].text.isEmpty ? w.map(\.text).joined(separator: " ") : lines[i].text
+                window.append(.init(text: text, at: at(base), w: payload))
             } else {
                 window.append(.init(text: lines[i].text, at: at(lines[i].timeMs)))
             }
@@ -1641,6 +1779,10 @@ final class NowPlayingCoordinator: ObservableObject {
     private func clear() {
         artworkTask?.cancel()
         artworkTask = nil
+        pendingArtworkTrack = nil
+        lastWrittenArtKey = nil
+        preEncodedWords = nil
+        lastWindowCache = nil
         lastPlayback = nil
         spotifyAnchor = nil
         spotifyStarts = []
