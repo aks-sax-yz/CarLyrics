@@ -66,10 +66,12 @@ final class NowPlayingCoordinator: ObservableObject {
     @Published var carPlayProgress: Bool {
         didSet { UserDefaults.standard.set(carPlayProgress, forKey: Self.carPlayProgressKey) }
     }
-    /// Only show the Live Activity / Dynamic Island widget while CarPlay is connected.
+    /// Only show the Live Activity / Dynamic Island widget (and run background location keep-alive)
+    /// while CarPlay is connected.
     @Published var carPlayOnly: Bool {
         didSet {
             UserDefaults.standard.set(carPlayOnly, forKey: Self.carPlayOnlyKey)
+            syncKeepAlive()
             if !allowsLiveActivity {
                 Task { await liveActivity.endAll(); refreshActivityDiagnostics() }
             }
@@ -263,13 +265,12 @@ final class NowPlayingCoordinator: ObservableObject {
     func start() {
         appleMusic.start()
         spotify.start()
-        keepAlive.wantsSpeed = hideWhileDriving
-        keepAlive.start() // location keep-alive runs in every mode
         youTube.start()
         #if targetEnvironment(simulator)
         if ProcessInfo.processInfo.arguments.contains("-updateTest"), updateTestUntil == nil { runUpdateTest() }
         #endif
         handleCarPlayRouteChange()
+        syncKeepAlive()
         guard loopTask == nil else { return }
         EventLog.log("app start state=\(Self.appState) widgetGroup=\(AppGroup.url != nil) build=\(Bundle.main.infoDictionary?["CFBundleVersion"] ?? "?") mode=\(sourceMode.rawValue) carplay=\(isCarPlayConnected)")
         EventLog.log("app group \(AppGroup.describe)") // diagnostic: is the folder shared with the widget?
@@ -290,10 +291,13 @@ final class NowPlayingCoordinator: ObservableObject {
                     }
                 }
             }
-            // Swiped away in the app switcher: end the location session too, or iOS keeps its
-            // Dynamic Island indicator (which reopens the app) after the app is gone (2026-11-27).
+            // Swiped away in the app switcher: end the location session and Spotify socket too,
+            // or iOS keeps its Dynamic Island location pill (which reopens the app) after it's gone.
             _ = center.addObserver(forName: UIApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.keepAlive.stop() }
+                MainActor.assumeIsolated {
+                    self?.keepAlive.stop()
+                    self?.spotify.stop()
+                }
             }
             // Screen off/on, to test whether freezes start when the display goes fully dark
             // (Akshat's lead, 2026-11-19). ponytail: SpringBoard's Darwin notification, not public
@@ -471,6 +475,7 @@ final class NowPlayingCoordinator: ObservableObject {
         case .active:
             start() // idempotent; restarts the loop after a Stop Car Lyrics run
             spotify.appBecameActive()
+            syncKeepAlive()
             keepAlive.appBecameActive()
             if allowsLiveActivity {
                 Task { await liveActivity.restart(); refreshActivityDiagnostics() }
@@ -480,6 +485,7 @@ final class NowPlayingCoordinator: ObservableObject {
             wasInBackground = false
         case .background:
             wasInBackground = true
+            syncKeepAlive()
             liveActivity.appEnteredBackground()
         default:
             break
@@ -518,10 +524,21 @@ final class NowPlayingCoordinator: ObservableObject {
         }
         if !connected { wordsOff = false } // the safety net lasts one drive
         if let storedLyrics, let track { setLyrics(storedLyrics, for: track) } // speaker ↔ car: Atmos or stereo
+        if shouldEnd { intentGraceUntil = .distantPast }
         isCarPlayConnected = connected
         UserDefaults.standard.set(connected, forKey: Self.carPlayKey)
+        syncKeepAlive()
         if shouldEnd || !allowsLiveActivity {
             Task { await liveActivity.endAll(); refreshActivityDiagnostics() }
+        }
+    }
+
+    private func syncKeepAlive() {
+        keepAlive.wantsSpeed = hideWhileDriving
+        if allowsLiveActivity {
+            keepAlive.start()
+        } else {
+            keepAlive.stop()
         }
     }
 
@@ -539,6 +556,7 @@ final class NowPlayingCoordinator: ObservableObject {
             if gap > Self.significantTickGap { recordTickGap(gap, at: now) }
         }
         lastTickWallClock = now
+        if keepAlive.isRunning != allowsLiveActivity { syncKeepAlive() }
         let keepAliveNow = keepAlive.status
         if keepAliveNow != keepAliveStatus {
             EventLog.log("keep-alive \(keepAliveNow)")

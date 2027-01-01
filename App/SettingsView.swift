@@ -50,7 +50,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Live Activity")
                 } footer: {
-                    Text("With Only on CarPlay on, the lyrics widget and Dynamic Island appear only while CarPlay is connected (lyrics inside the app still work anytime). Album uses the artwork's color in Apple Music and falls back to the color above. With the progress bar on, CarPlay lyrics are a little smaller so it fits.")
+                    Text("With Only on CarPlay on, the lyrics widget, Dynamic Island, and background location keep-alive run only while CarPlay is connected (lyrics inside the app still work anytime). Album uses the artwork's color in Apple Music and falls back to the color above. With the progress bar on, CarPlay lyrics are a little smaller so it fits.")
                 }
 
                 Section {

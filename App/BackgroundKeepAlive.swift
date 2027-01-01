@@ -23,7 +23,7 @@ final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
 
     private let manager = CLLocationManager()
     private var backgroundSession: CLBackgroundActivitySession?
-    private var running = false
+    private(set) var isRunning = false
     private(set) var lastLocationUpdate: Date?
     private(set) var lastError: String?
     /// Driving, from GPS speed (Hide Lyrics While Driving). Only measured while `wantsSpeed`.
@@ -114,8 +114,8 @@ final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
     }
 
     func start() {
-        guard !running else { return }
-        running = true
+        guard !isRunning else { return }
+        isRunning = true
         if manager.authorizationStatus == .notDetermined {
             manager.requestWhenInUseAuthorization()
             return
@@ -123,12 +123,12 @@ final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
         startLocationUpdatesIfAuthorized()
     }
 
-    /// Stop Car Lyrics: drop the background grant so iOS can suspend the app.
+    /// Stop Car Lyrics: drop the background grant so iOS removes the Dynamic Island location pill
+    /// and can suspend the app.
     func stop() {
-        guard running else { return }
-        running = false
-        manager.stopUpdatingLocation()
+        isRunning = false
         manager.allowsBackgroundLocationUpdates = false
+        manager.stopUpdatingLocation()
         backgroundSession?.invalidate()
         backgroundSession = nil
         lastLocationUpdate = nil
@@ -137,14 +137,14 @@ final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
     /// A background-created session can only rejoin an existing grant. Recreate it whenever the
     /// app becomes active so Settings permission changes and system relaunches get a foreground grant.
     func appBecameActive() {
-        guard running else { return }
+        guard isRunning else { return }
         backgroundSession?.invalidate()
         backgroundSession = nil
         startLocationUpdatesIfAuthorized()
     }
 
     private func startLocationUpdatesIfAuthorized() {
-        guard running,
+        guard isRunning,
               manager.authorizationStatus == .authorizedWhenInUse ||
               manager.authorizationStatus == .authorizedAlways
         else { return }
